@@ -1,48 +1,78 @@
 diff --git a/homeassistant/components/reolink/media_source.py b/homeassistant/components/reolink/media_source.py
-index 2d2aef295e..e9f3be88ef 100644
+index db68d511ef..07412c65f9 100644
 --- a/homeassistant/components/reolink/media_source.py
 +++ b/homeassistant/components/reolink/media_source.py
-@@ -19,9 +19,10 @@ from homeassistant.components.media_source import (
- from homeassistant.components.stream import create_stream
+@@ -4,9 +4,10 @@ import datetime as dt
+ import logging
+ from typing import override
+ 
++from reolink_aio.enums import VodRequestType
+ from reolink_aio.typings import VOD_trigger
+ 
+-from homeassistant.components.camera import DOMAIN as CAM_DOMAIN
++from homeassistant.components.camera import DOMAIN as CAM_DOMAIN, DynamicStreamSettings
+ from homeassistant.components.media_player import MediaClass, MediaType
+ from homeassistant.components.media_source import (
+     BrowseMediaSource,
+@@ -15,11 +16,12 @@ from homeassistant.components.media_source import (
+     PlayMedia,
+     Unresolvable,
+ )
++from homeassistant.components.stream import create_stream
  from homeassistant.core import HomeAssistant
  from homeassistant.helpers import device_registry as dr, entity_registry as er
-+from homeassistant.util import dt as dt_util
  
  from .const import DOMAIN
 -from .util import get_host
-+from .util import get_host, get_seek, get_vod_type
- from .views import async_generate_playback_proxy_url
++from .util import get_host, get_seek
+ from .views import async_generate_playback_proxy_url, async_generate_thumbnail_url
  
  _LOGGER = logging.getLogger(__name__)
-@@ -77,14 +78,7 @@ class ReolinkVODMediaSource(MediaSource):
+@@ -69,13 +71,40 @@ class ReolinkVODMediaSource(MediaSource):
+                 translation_placeholders={"identifier": str(item.identifier)},
+             )
+ 
+-        _, config_entry_id, channel_str, stream_res, _, start_time, end_time = (
+-            identifier
+-        )
++        (
++            _,
++            config_entry_id,
++            channel_str,
++            stream_res,
++            filename,
++            start_time,
++            end_time,
++        ) = identifier
+         channel = int(channel_str)
  
          host = get_host(self.hass, config_entry_id)
  
--        def get_vod_type() -> VodRequestType:
--            if host.api.is_nvr:
--                return VodRequestType.NVR_DOWNLOAD
--            if filename.endswith((".mp4", ".vref")):
--                return VodRequestType.PLAYBACK
--            return VodRequestType.RTMP
--
--        vod_type = get_vod_type()
-+        vod_type = get_vod_type(host, filename)
- 
-         if vod_type is VodRequestType.NVR_DOWNLOAD:
-             filename = f"{start_time}_{end_time}"
-@@ -99,8 +93,10 @@ class ReolinkVODMediaSource(MediaSource):
-             )
-             return PlayMedia(proxy_url, "video/mp4")
- 
-+        seek = get_seek(filename, start_time)
++        if host.api.is_nvr and host.api.firmware_v2:
++            # Firmware 2.x NVRs support neither the Download nor the Playback command,
++            # which the Baichuan download below relies on; their recordings are only
++            # reachable over plain RTMP, streamed through the stream component.
++            seek = get_seek(filename, start_time)
++            mime_type, url = await host.api.get_vod_source(
++                channel, filename, stream_res, VodRequestType.RTMP, seek
++            )
++            if _LOGGER.isEnabledFor(logging.DEBUG):
++                _LOGGER.debug(
++                    "Opening VOD stream from %s: %s",
++                    host.api.camera_name(channel),
++                    host.api.hide_password(url),
++                )
 +
-         mime_type, url = await host.api.get_vod_source(
--            channel, filename, stream_res, vod_type
-+            channel, filename, stream_res, vod_type, seek
-         )
-         if _LOGGER.isEnabledFor(logging.DEBUG):
-             _LOGGER.debug(
-@@ -176,6 +172,52 @@ class ReolinkVODMediaSource(MediaSource):
++            stream = create_stream(self.hass, url, {}, DynamicStreamSettings())
++            stream.add_provider("hls", timeout=3600)
++            stream_url: str = stream.endpoint_url("hls")
++            stream_url = stream_url.replace("master_", "")
++            return PlayMedia(stream_url, mime_type)
++
+         start = dt.datetime.strptime(start_time, "%Y%m%d%H%M%S")
+         end = dt.datetime.strptime(end_time, "%Y%m%d%H%M%S")
+         _LOGGER.debug(
+@@ -150,6 +179,52 @@ class ReolinkVODMediaSource(MediaSource):
                  event,
              )
  
@@ -96,14 +126,15 @@ index 2d2aef295e..e9f3be88ef 100644
              translation_domain=DOMAIN,
              translation_key="unknown_media_item",
 diff --git a/homeassistant/components/reolink/services.py b/homeassistant/components/reolink/services.py
-index 18c042e6a6..629c3b9bc4 100644
+index f4d5e38a6f..139e1330d2 100644
 --- a/homeassistant/components/reolink/services.py
 +++ b/homeassistant/components/reolink/services.py
-@@ -1,24 +1,48 @@
+@@ -1,25 +1,49 @@
  """Reolink additional services."""
  
 +import asyncio
 +from datetime import datetime, timedelta
+ from enum import StrEnum
 +from functools import partial
 +import logging
  import os
@@ -120,7 +151,7 @@ index 18c042e6a6..629c3b9bc4 100644
  from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN
  from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
 +from homeassistant.config_entries import ConfigEntry
- from homeassistant.const import ATTR_DEVICE_ID, CONF_FILENAME
+ from homeassistant.const import CommonServiceArgument
 -from homeassistant.core import HomeAssistant, ServiceCall, callback
 -from homeassistant.exceptions import ServiceValidationError
 -from homeassistant.helpers import config_validation as cv, service
@@ -153,16 +184,23 @@ index 18c042e6a6..629c3b9bc4 100644
  
  if TYPE_CHECKING:
      from .camera import ReolinkCamera
-@@ -28,6 +52,23 @@ ATTR_SPEED = "speed"
- ATTR_TIMESTAMP = "timestamp"
- SERVICE_PTZ_MOVE = "ptz_move"
- SERVICE_SNAPSHOT_PAST = "snapshot_past"
-+ATTR_PRE_ROLL = "pre_roll"
-+ATTR_STREAM = "stream"
-+ATTR_DURATION = "duration"
-+ATTR_FILENAME = "filename"
-+SERVICE_VOD_LINK = "vod_link"
-+SERVICE_VOD_DOWNLOAD = "vod_download"
+@@ -31,6 +55,8 @@ class ReolinkService(StrEnum):
+     PTZ_MOVE = "ptz_move"
+     PLAY_CHIME = "play_chime"
+     SNAPSHOT_PAST = "snapshot_past"
++    VOD_LINK = "vod_link"
++    VOD_DOWNLOAD = "vod_download"
+ 
+ 
+ class ReolinkServiceArgument(StrEnum):
+@@ -40,6 +66,21 @@ class ReolinkServiceArgument(StrEnum):
+     RINGTONE = "ringtone"
+     TIMESTAMP = "timestamp"
+     FILENAME = "filename"
++    PRE_ROLL = "pre_roll"
++    STREAM = "stream"
++    DURATION = "duration"
++
 +
 +# How far back to look for the recording covering a moment. Continuous recording is
 +# stored in blocks of roughly an hour, so a few hours of margin finds the block
@@ -177,15 +215,7 @@ index 18c042e6a6..629c3b9bc4 100644
  
  
  def _write_image(to_file: str, image: bytes) -> None:
-@@ -62,6 +103,7 @@ async def _async_snapshot_past(
-         raise os_write_error(err, snapshot_file) from err
- 
- 
-+
- @raise_translated_error
- async def _async_play_chime(service_call: ServiceCall) -> None:
-     """Play a ringtone."""
-@@ -87,6 +129,182 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
+@@ -101,6 +142,182 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
          await chime.play(ChimeToneEnum[ringtone].value)
  
  
@@ -199,7 +229,7 @@ index 18c042e6a6..629c3b9bc4 100644
 +    """
 +    service_data = service_call.data
 +    device, config_entry = service.async_get_device_and_config_entry(
-+        service_call.hass, DOMAIN, service_data[ATTR_DEVICE_ID]
++        service_call.hass, DOMAIN, service_data[CommonServiceArgument.DEVICE_ID]
 +    )
 +
 +    host: ReolinkHost = config_entry.runtime_data.host
@@ -213,10 +243,10 @@ index 18c042e6a6..629c3b9bc4 100644
 +            translation_placeholders={"device_name": str(device.name)},
 +        )
 +
-+    stream = service_data[ATTR_STREAM]
-+    timestamp = service_data.get(ATTR_TIMESTAMP) or dt_util.now()
++    stream = service_data[ReolinkServiceArgument.STREAM]
++    timestamp = service_data.get(ReolinkServiceArgument.TIMESTAMP) or dt_util.now()
 +    moment = dt_util.as_local(timestamp) - timedelta(
-+        seconds=service_data[ATTR_PRE_ROLL]
++        seconds=service_data[ReolinkServiceArgument.PRE_ROLL]
 +    )
 +
 +    # A search may not span two calendar months on every firmware, so never reach
@@ -251,7 +281,7 @@ index 18c042e6a6..629c3b9bc4 100644
 +    _device, config_entry, _host, channel, moment, recording = (
 +        await _async_locate_recording(service_call)
 +    )
-+    stream = service_call.data[ATTR_STREAM]
++    stream = service_call.data[ReolinkServiceArgument.STREAM]
 +
 +    # The media source derives the seek offset from the difference between this start
 +    # time and the start of the block, so naming the moment here starts playback there.
@@ -284,10 +314,10 @@ index 18c042e6a6..629c3b9bc4 100644
 +        await _async_locate_recording(service_call)
 +    )
 +    service_data = service_call.data
-+    stream_res = service_data[ATTR_STREAM]
-+    duration = service_data[ATTR_DURATION]
++    stream_res = service_data[ReolinkServiceArgument.STREAM]
++    duration = service_data[ReolinkServiceArgument.DURATION]
 +
-+    video_path = service_data.get(ATTR_FILENAME) or (
++    video_path = service_data.get(ReolinkServiceArgument.FILENAME) or (
 +        f"/media/reolink/{slugify(str(device.name))}"
 +        f"/{moment.strftime('%Y-%m-%d_%H-%M-%S')}.mp4"
 +    )
@@ -368,20 +398,20 @@ index 18c042e6a6..629c3b9bc4 100644
  @callback
  def async_setup_services(hass: HomeAssistant) -> None:
      """Set up Reolink services."""
-@@ -104,6 +322,42 @@ def async_setup_services(hass: HomeAssistant) -> None:
+@@ -118,6 +335,42 @@ def async_setup_services(hass: HomeAssistant) -> None:
              }
          ),
      )
 +    hass.services.async_register(
 +        DOMAIN,
-+        SERVICE_VOD_LINK,
++        ReolinkService.VOD_LINK,
 +        _async_vod_link,
 +        schema=probatio.Schema(
 +            {
-+                probatio.Required(ATTR_DEVICE_ID): cv.string,
-+                probatio.Optional(ATTR_TIMESTAMP): cv.datetime,
-+                probatio.Optional(ATTR_PRE_ROLL, default=0): cv.positive_int,
-+                probatio.Optional(ATTR_STREAM, default="sub"): probatio.In(
++                probatio.Required(CommonServiceArgument.DEVICE_ID): cv.string,
++                probatio.Optional(ReolinkServiceArgument.TIMESTAMP): cv.datetime,
++                probatio.Optional(ReolinkServiceArgument.PRE_ROLL, default=0): cv.positive_int,
++                probatio.Optional(ReolinkServiceArgument.STREAM, default="sub"): probatio.In(
 +                    ["sub", "main"]
 +                ),
 +            }
@@ -390,18 +420,18 @@ index 18c042e6a6..629c3b9bc4 100644
 +    )
 +    hass.services.async_register(
 +        DOMAIN,
-+        SERVICE_VOD_DOWNLOAD,
++        ReolinkService.VOD_DOWNLOAD,
 +        _async_vod_download,
 +        schema=probatio.Schema(
 +            {
-+                probatio.Required(ATTR_DEVICE_ID): cv.string,
-+                probatio.Optional(ATTR_TIMESTAMP): cv.datetime,
-+                probatio.Optional(ATTR_PRE_ROLL, default=0): cv.positive_int,
-+                probatio.Optional(ATTR_DURATION, default=30): probatio.All(
++                probatio.Required(CommonServiceArgument.DEVICE_ID): cv.string,
++                probatio.Optional(ReolinkServiceArgument.TIMESTAMP): cv.datetime,
++                probatio.Optional(ReolinkServiceArgument.PRE_ROLL, default=0): cv.positive_int,
++                probatio.Optional(ReolinkServiceArgument.DURATION, default=30): probatio.All(
 +                    cv.positive_int, probatio.Range(min=1, max=600)
 +                ),
-+                probatio.Optional(ATTR_FILENAME): cv.string,
-+                probatio.Optional(ATTR_STREAM, default="sub"): probatio.In(
++                probatio.Optional(ReolinkServiceArgument.FILENAME): cv.string,
++                probatio.Optional(ReolinkServiceArgument.STREAM, default="sub"): probatio.In(
 +                    ["sub", "main"]
 +                ),
 +            }
@@ -489,7 +519,7 @@ index 6cdf81a0cf..eb4297f3c9 100644
    fields:
      device_id:
 diff --git a/homeassistant/components/reolink/strings.json b/homeassistant/components/reolink/strings.json
-index e32d1698ad..9491e8a0d4 100644
+index b9f119e40f..1ffe702bf6 100644
 --- a/homeassistant/components/reolink/strings.json
 +++ b/homeassistant/components/reolink/strings.json
 @@ -991,6 +991,21 @@
@@ -574,7 +604,7 @@ index e32d1698ad..9491e8a0d4 100644
    }
  }
 diff --git a/homeassistant/components/reolink/util.py b/homeassistant/components/reolink/util.py
-index f8338b409a..08dc7d4487 100644
+index 546b6e5f6c..6d33142352 100644
 --- a/homeassistant/components/reolink/util.py
 +++ b/homeassistant/components/reolink/util.py
 @@ -2,8 +2,11 @@
@@ -606,7 +636,7 @@ index f8338b409a..08dc7d4487 100644
  STORAGE_VERSION = 1
  
  type ReolinkConfigEntry = config_entries.ConfigEntry[ReolinkData]
-@@ -55,6 +61,42 @@ def is_connected(hass: HomeAssistant, config_entry: config_entries.ConfigEntry)
+@@ -55,6 +61,42 @@ def is_connected(hass: HomeAssistant, config_entry: ReolinkConfigEntry) -> bool:
      )
  
  
