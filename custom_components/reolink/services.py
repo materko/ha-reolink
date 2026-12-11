@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta
+from enum import StrEnum
 from functools import partial
 import logging
 import os
@@ -17,7 +18,7 @@ from reolink_aio.utils import to_reolink_time_id
 from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN
 from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import ATTR_DEVICE_ID, CONF_FILENAME
+from homeassistant.const import CommonServiceArgument
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
@@ -47,17 +48,28 @@ from .util import (
 if TYPE_CHECKING:
     from .camera import ReolinkCamera
 
-ATTR_RINGTONE = "ringtone"
-ATTR_SPEED = "speed"
-ATTR_TIMESTAMP = "timestamp"
-SERVICE_PTZ_MOVE = "ptz_move"
-SERVICE_SNAPSHOT_PAST = "snapshot_past"
-ATTR_PRE_ROLL = "pre_roll"
-ATTR_STREAM = "stream"
-ATTR_DURATION = "duration"
-ATTR_FILENAME = "filename"
-SERVICE_VOD_LINK = "vod_link"
-SERVICE_VOD_DOWNLOAD = "vod_download"
+
+class ReolinkService(StrEnum):
+    """Store keys for Reolink services."""
+
+    PTZ_MOVE = "ptz_move"
+    PLAY_CHIME = "play_chime"
+    SNAPSHOT_PAST = "snapshot_past"
+    VOD_LINK = "vod_link"
+    VOD_DOWNLOAD = "vod_download"
+
+
+class ReolinkServiceArgument(StrEnum):
+    """Store keys for Reolink service arguments."""
+
+    SPEED = "speed"
+    RINGTONE = "ringtone"
+    TIMESTAMP = "timestamp"
+    FILENAME = "filename"
+    PRE_ROLL = "pre_roll"
+    STREAM = "stream"
+    DURATION = "duration"
+
 
 # How far back to look for the recording covering a moment. Continuous recording is
 # stored in blocks of roughly an hour, so a few hours of margin finds the block
@@ -83,7 +95,7 @@ async def _async_snapshot_past(
 ) -> None:
     """Save a snapshot of a past moment in time to a file."""
     hass = camera.hass
-    filename: Template = service_call.data[CONF_FILENAME]
+    filename: Template = service_call.data[ReolinkServiceArgument.FILENAME]
     snapshot_file = filename.async_render()
 
     if not await hass.async_add_executor_job(
@@ -95,7 +107,9 @@ async def _async_snapshot_past(
             translation_placeholders={"filename": snapshot_file},
         )
 
-    image = await camera.async_camera_image_past(service_call.data[ATTR_TIMESTAMP])
+    image = await camera.async_camera_image_past(
+        service_call.data[ReolinkServiceArgument.TIMESTAMP]
+    )
 
     try:
         await hass.async_add_executor_job(_write_image, snapshot_file, image)
@@ -103,13 +117,12 @@ async def _async_snapshot_past(
         raise os_write_error(err, snapshot_file) from err
 
 
-
 @raise_translated_error
 async def _async_play_chime(service_call: ServiceCall) -> None:
     """Play a ringtone."""
     service_data = service_call.data
 
-    for device_id in service_data[ATTR_DEVICE_ID]:
+    for device_id in service_data[CommonServiceArgument.DEVICE_ID]:
         device, config_entry = service.async_get_device_and_config_entry(
             service_call.hass, DOMAIN, device_id
         )
@@ -125,7 +138,7 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
                 translation_placeholders={"device_name": str(device.name)},
             )
 
-        ringtone = service_data[ATTR_RINGTONE]
+        ringtone = service_data[ReolinkServiceArgument.RINGTONE]
         await chime.play(ChimeToneEnum[ringtone].value)
 
 
@@ -139,7 +152,7 @@ async def _async_locate_recording(
     """
     service_data = service_call.data
     device, config_entry = service.async_get_device_and_config_entry(
-        service_call.hass, DOMAIN, service_data[ATTR_DEVICE_ID]
+        service_call.hass, DOMAIN, service_data[CommonServiceArgument.DEVICE_ID]
     )
 
     host: ReolinkHost = config_entry.runtime_data.host
@@ -153,10 +166,10 @@ async def _async_locate_recording(
             translation_placeholders={"device_name": str(device.name)},
         )
 
-    stream = service_data[ATTR_STREAM]
-    timestamp = service_data.get(ATTR_TIMESTAMP) or dt_util.now()
+    stream = service_data[ReolinkServiceArgument.STREAM]
+    timestamp = service_data.get(ReolinkServiceArgument.TIMESTAMP) or dt_util.now()
     moment = dt_util.as_local(timestamp) - timedelta(
-        seconds=service_data[ATTR_PRE_ROLL]
+        seconds=service_data[ReolinkServiceArgument.PRE_ROLL]
     )
 
     # A search may not span two calendar months on every firmware, so never reach
@@ -191,7 +204,7 @@ async def _async_vod_link(service_call: ServiceCall) -> ServiceResponse:
     _device, config_entry, _host, channel, moment, recording = (
         await _async_locate_recording(service_call)
     )
-    stream = service_call.data[ATTR_STREAM]
+    stream = service_call.data[ReolinkServiceArgument.STREAM]
 
     # The media source derives the seek offset from the difference between this start
     # time and the start of the block, so naming the moment here starts playback there.
@@ -224,10 +237,10 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
         await _async_locate_recording(service_call)
     )
     service_data = service_call.data
-    stream_res = service_data[ATTR_STREAM]
-    duration = service_data[ATTR_DURATION]
+    stream_res = service_data[ReolinkServiceArgument.STREAM]
+    duration = service_data[ReolinkServiceArgument.DURATION]
 
-    video_path = service_data.get(ATTR_FILENAME) or (
+    video_path = service_data.get(ReolinkServiceArgument.FILENAME) or (
         f"/media/reolink/{slugify(str(device.name))}"
         f"/{moment.strftime('%Y-%m-%d_%H-%M-%S')}.mp4"
     )
@@ -311,12 +324,12 @@ def async_setup_services(hass: HomeAssistant) -> None:
 
     hass.services.async_register(
         DOMAIN,
-        "play_chime",
+        ReolinkService.PLAY_CHIME,
         _async_play_chime,
         schema=probatio.Schema(
             {
-                probatio.Required(ATTR_DEVICE_ID): list[str],
-                probatio.Required(ATTR_RINGTONE): probatio.In(
+                probatio.Required(CommonServiceArgument.DEVICE_ID): list[str],
+                probatio.Required(ReolinkServiceArgument.RINGTONE): probatio.In(
                     [method.name for method in ChimeToneEnum][1:]
                 ),
             }
@@ -324,14 +337,14 @@ def async_setup_services(hass: HomeAssistant) -> None:
     )
     hass.services.async_register(
         DOMAIN,
-        SERVICE_VOD_LINK,
+        ReolinkService.VOD_LINK,
         _async_vod_link,
         schema=probatio.Schema(
             {
-                probatio.Required(ATTR_DEVICE_ID): cv.string,
-                probatio.Optional(ATTR_TIMESTAMP): cv.datetime,
-                probatio.Optional(ATTR_PRE_ROLL, default=0): cv.positive_int,
-                probatio.Optional(ATTR_STREAM, default="sub"): probatio.In(
+                probatio.Required(CommonServiceArgument.DEVICE_ID): cv.string,
+                probatio.Optional(ReolinkServiceArgument.TIMESTAMP): cv.datetime,
+                probatio.Optional(ReolinkServiceArgument.PRE_ROLL, default=0): cv.positive_int,
+                probatio.Optional(ReolinkServiceArgument.STREAM, default="sub"): probatio.In(
                     ["sub", "main"]
                 ),
             }
@@ -340,18 +353,18 @@ def async_setup_services(hass: HomeAssistant) -> None:
     )
     hass.services.async_register(
         DOMAIN,
-        SERVICE_VOD_DOWNLOAD,
+        ReolinkService.VOD_DOWNLOAD,
         _async_vod_download,
         schema=probatio.Schema(
             {
-                probatio.Required(ATTR_DEVICE_ID): cv.string,
-                probatio.Optional(ATTR_TIMESTAMP): cv.datetime,
-                probatio.Optional(ATTR_PRE_ROLL, default=0): cv.positive_int,
-                probatio.Optional(ATTR_DURATION, default=30): probatio.All(
+                probatio.Required(CommonServiceArgument.DEVICE_ID): cv.string,
+                probatio.Optional(ReolinkServiceArgument.TIMESTAMP): cv.datetime,
+                probatio.Optional(ReolinkServiceArgument.PRE_ROLL, default=0): cv.positive_int,
+                probatio.Optional(ReolinkServiceArgument.DURATION, default=30): probatio.All(
                     cv.positive_int, probatio.Range(min=1, max=600)
                 ),
-                probatio.Optional(ATTR_FILENAME): cv.string,
-                probatio.Optional(ATTR_STREAM, default="sub"): probatio.In(
+                probatio.Optional(ReolinkServiceArgument.FILENAME): cv.string,
+                probatio.Optional(ReolinkServiceArgument.STREAM, default="sub"): probatio.In(
                     ["sub", "main"]
                 ),
             }
@@ -361,20 +374,20 @@ def async_setup_services(hass: HomeAssistant) -> None:
     service.async_register_platform_entity_service(
         hass,
         DOMAIN,
-        SERVICE_PTZ_MOVE,
+        ReolinkService.PTZ_MOVE,
         entity_domain=BUTTON_DOMAIN,
-        schema={probatio.Required(ATTR_SPEED): cv.positive_int},
+        schema={probatio.Required(ReolinkServiceArgument.SPEED): cv.positive_int},
         func="async_ptz_move",
         required_features=[SUPPORT_PTZ_SPEED],
     )
     service.async_register_platform_entity_service(
         hass,
         DOMAIN,
-        SERVICE_SNAPSHOT_PAST,
+        ReolinkService.SNAPSHOT_PAST,
         entity_domain=CAMERA_DOMAIN,
         schema={
-            probatio.Required(CONF_FILENAME): cv.template,
-            probatio.Required(ATTR_TIMESTAMP): cv.datetime,
+            probatio.Required(ReolinkServiceArgument.FILENAME): cv.template,
+            probatio.Required(ReolinkServiceArgument.TIMESTAMP): cv.datetime,
         },
         func=_async_snapshot_past,
     )
