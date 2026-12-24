@@ -25,14 +25,22 @@ The media browser still plays recordings via RTMP. The dedicated clip
 connection uses the library's BC mode for commands 143 and 144 when the
 recorder advertises 01dd at login. Other connections are unchanged.
 
-Everything else lives in [materko/reolink_aio](https://github.com/materko/reolink_aio)
-(branch `fw2x`), the patched Reolink API library this build depends on:
+When an interval crosses two recording files, the NVR can repeat disk blocks
+and cut a frame in half. Since **2026.12.3.2**, the downloader joins overlapping
+blocks before decoding video and audio. It rejects unresolved jumps larger
+than 250 ms before FFmpeg can rewrite the timestamps.
+
+See [Downloading clips](docs/clips.md) for a service example, recording timing,
+fallback behaviour and verification steps.
+
+The build pins a commit of [materko/reolink_aio](https://github.com/materko/reolink_aio).
+The library handles these firmware differences.
 
 - **`Search` may not span two calendar months** on firmware 2.x — it answers
   `rspCode -12` ("get config failed"). Upstream deliberately queries a two-month
   range to halve the number of requests, which is exactly what breaks. Searches
   are split per month instead.
-- **Recordings play only over plain RTMP.** The `/flv?...playback.bcs` wrapper
+- **Browser playback uses plain RTMP.** The `/flv?...playback.bcs` wrapper
   returns 404 and the `Playback` command answers "not support"; the device's own
   web interface uses `rtmp://<host>:1935/bcs/playback.bcs?...&token=...`.
 - **RTMP accepts token authentication only** — user/password fails with an I/O
@@ -55,13 +63,14 @@ RTSP main stream.
 the newest Home Assistant release, applies `patches/fw2x.patch`, points the manifest
 at the pinned library commit, and — only when the result actually differs from the
 last build — commits it and publishes a release named after the Home Assistant
-version. HACS then offers it as an update.
+version. HACS then offers it as an update. A revision suffix such as `.2` identifies
+a new integration build for the same upstream release.
 
 If Home Assistant changes the same lines the patch touches, `git apply` fails and the
 workflow errors out, which GitHub reports by e-mail. That is the one step no
 automation can take over: someone has to decide how the two changes fit together.
-The patch is refreshed in [materko/homeassistant-core](https://github.com/materko/homeassistant-core)
-(branch `fw2x`) and copied back here.
+When changing the component, update `patches/fw2x.patch` in the same commit.
+The build recreates the component directory from upstream before applying it.
 
 Updating the library is deliberately manual too: the `REOLINK_AIO` variable at the
 top of the workflow pins an exact commit, so a build never silently picks up
