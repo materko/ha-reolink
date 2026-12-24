@@ -18,7 +18,7 @@ from reolink_aio.utils import to_reolink_time_id
 from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN
 from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CommonServiceArgument
+from homeassistant.const import CONF_PASSWORD, CommonServiceArgument
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
@@ -36,6 +36,7 @@ from homeassistant.helpers.os_error import os_write_error
 from homeassistant.helpers.template import Template
 from homeassistant.util import dt as dt_util, slugify
 
+from .clip import download
 from .const import DOMAIN, SUPPORT_PTZ_SPEED
 from .host import ReolinkHost
 from .util import (
@@ -245,17 +246,6 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
         f"/{moment.strftime('%Y-%m-%d_%H-%M-%S')}.mp4"
     )
 
-    filename = recording.file_name
-    vod_type = get_vod_type(host, filename)
-    seek = get_seek(filename, to_reolink_time_id(moment))
-    if vod_type is VodRequestType.NVR_DOWNLOAD:
-        # This request type addresses a recording by the span it covers, not by name.
-        filename = f"{recording.start_time_id}_{recording.end_time_id}"
-
-    _mime_type, url = await host.api.get_vod_source(
-        channel, filename, stream_res, vod_type, seek
-    )
-
     hass = service_call.hass
     if not hass.config.is_allowed_path(video_path):
         raise ServiceValidationError(
@@ -270,6 +260,45 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
 
     await hass.async_add_executor_job(
         partial(os.makedirs, os.path.dirname(video_path), exist_ok=True)
+    )
+
+    if host.api.is_nvr and host.api.firmware_v2:
+        try:
+            async with host.clip_lock:
+                await download(
+                    host.api,
+                    _config_entry.data[CONF_PASSWORD],
+                    channel,
+                    moment,
+                    duration,
+                    stream_res,
+                    get_ffmpeg_manager(hass).binary,
+                    video_path,
+                )
+        except Exception as err:  # noqa: BLE001
+            # Keep the existing RTMP path for devices without a working cut API.
+            _LOGGER.warning(
+                "Baichuan clip failed on channel %s (%s), using RTMP",
+                channel, type(err).__name__,
+            )
+        else:
+            return {
+                "filename": video_path,
+                "start": moment.isoformat(timespec="seconds"),
+                "duration": duration,
+                "recording_start": recording.start_time.isoformat(timespec="seconds"),
+                "method": "baichuan",
+            }
+
+    filename = recording.file_name
+    vod_type = get_vod_type(host, filename)
+    seek = get_seek(filename, to_reolink_time_id(moment))
+    if vod_type is VodRequestType.NVR_DOWNLOAD:
+        # This request type addresses a recording by the span it covers, not by name.
+        filename = f"{recording.start_time_id}_{recording.end_time_id}"
+
+    _mime_type, url = await host.api.get_vod_source(
+        channel, filename, stream_res, vod_type, seek
     )
 
     # Cut on the timestamps in the video rather than on elapsed time: a recorder

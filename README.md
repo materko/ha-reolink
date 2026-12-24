@@ -13,9 +13,17 @@ Verified on an **RLN8-410-E** (hardware H3MB16, firmware `v2.0.0.269_20042901`).
 
 ## What is patched
 
-The integration itself needs one change, in `media_source.py`: NVR recordings are
-normally fetched with the `Download` command, which firmware 2.x does not have,
-so they are requested over plain RTMP instead.
+For firmware 2.x NVRs, `reolink.vod_download` uses Baichuan DownloadByTime
+on a dedicated connection. It requests four extra seconds at each end, reads
+the first keyframe timestamp, and remuxes the requested interval without
+transcoding. A per-recorder lock serializes clip downloads. The service adds
+`method: baichuan` to successful direct downloads. It checks video duration
+and timestamp continuity before publishing the file. The existing RTMP path
+is used if the cut fails. Keep any downstream checks for short RTMP clips.
+
+The media browser still plays recordings via RTMP. The dedicated clip
+connection uses the library's BC mode for commands 143 and 144 when the
+recorder advertises 01dd at login. Other connections are unchanged.
 
 Everything else lives in [materko/reolink_aio](https://github.com/materko/reolink_aio)
 (branch `fw2x`), the patched Reolink API library this build depends on:

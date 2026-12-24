@@ -123,6 +123,7 @@ class ReolinkHost:
 
         self.hls_playback: ReolinkHlsPlayback | None = None
         self._hls_playback_lock = asyncio.Lock()
+        self.clip_lock = asyncio.Lock()
         self.starting: bool = True
         self.privacy_mode: bool | None = None
         self.credential_errors: int = 0

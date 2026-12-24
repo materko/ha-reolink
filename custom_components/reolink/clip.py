@@ -1,0 +1,165 @@
+"""Time-based NVR 2.x clips, isolated from the integration's live connection."""
+
+import asyncio
+import re
+import struct
+from contextlib import aclosing
+from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from reolink_aio.baichuan.baichuan import (
+    Baichuan,
+    ConnectionEnum,
+    EncType,
+    xml_time_range,
+    xmls,
+)
+from reolink_aio.baichuan.media_decoder import MediaStream
+
+# 2.x can start on P frames. Only the I-frame extension carries the epoch.
+_KEY = re.compile(rb"00dcH26[45].{4}[\x04-\x40]\x00\x00\x00.{8}(.{4})", re.DOTALL)
+_MARGIN = timedelta(seconds=4)
+
+
+class ClipConnection(Baichuan):
+    """Match the login response of the pinned library on a dedicated TCP session."""
+
+    _clip_mode = EncType.AES
+
+    def _decrypt(self, data, len_header, cmd_id, enc_type=EncType.AES):
+        result = super()._decrypt(data, len_header, cmd_id, enc_type)
+        if cmd_id == 1 and len_header == 20:
+            self._clip_mode = EncType.BC if data[16:18] == b"\x01\xdd" else EncType.AES
+        return result
+
+    async def send(self, cmd_id, *args, **kwargs):
+        if cmd_id in (143, 144) and not args:
+            kwargs.update(enc_type=self._clip_mode, retry=1)
+        return await super().send(cmd_id, *args, **kwargs)
+
+
+async def _receive(chunks, binary, raw):
+    """Stream to disk, retaining only enough bytes for a split frame header."""
+    epoch = None
+
+    async def observe():
+        nonlocal epoch
+        tail = b""
+        async for part in chunks:
+            if epoch is None:
+                block = tail + part
+                if match := _KEY.search(block):
+                    epoch = struct.unpack("<I", match[1])[0]
+                tail = block[-27:]
+            yield part
+
+    stream = MediaStream()
+    target = await asyncio.to_thread(raw.open, "wb")
+    try:
+        async with aclosing(stream.stream_mp4(observe(), binary)) as mp4:
+            async for block in mp4:
+                await asyncio.to_thread(target.write, block)
+    finally:
+        await asyncio.to_thread(target.close)
+    if epoch is None:
+        raise ValueError("Missing video keyframe")
+    return epoch
+
+
+def _cut(raw, target, start, duration, epoch):
+    """Remux with an MP4 edit list for the GOP preceding the requested time."""
+    import av
+
+    offset = start.timestamp() - epoch
+    if not 0 <= offset <= 10:
+        raise ValueError("NVR time outside pre-roll")
+    cut = raw.with_name("clip.mp4")
+    with av.open(str(raw)) as src:
+        video = src.streams.video[0]
+        keys = [
+            float(p.pts * p.time_base)
+            for p in src.demux(video)
+            if p.is_keyframe and p.pts is not None
+        ]
+    if not keys:
+        raise ValueError("Missing MP4 keyframe")
+    origin = keys[0] + offset
+    key = max(t for t in keys if t <= origin)
+    last = None
+    with (
+        av.open(str(raw)) as src,
+        av.open(str(cut), "w", options={"movflags": "+faststart"}) as dst,
+    ):
+        streams = {
+            s.index: dst.add_stream_from_template(s)
+            for s in src.streams
+            if s.type in ("audio", "video")
+        }
+        for p in src.demux():
+            if p.pts is None or p.dts is None or p.stream.index not in streams:
+                continue
+            t = float(p.pts * p.time_base)
+            if t >= origin + duration:
+                continue
+            if p.stream.type == "video":
+                if t < key:
+                    continue
+                if last is not None and not 0 < t - last <= 0.25:
+                    raise ValueError("Discontinuous video")
+                last = t
+            elif t < origin:
+                continue
+            shift = round(origin / p.time_base)
+            p.pts -= shift
+            p.dts -= shift
+            p.stream = streams[p.stream.index]
+            dst.mux(p)
+    if last is None or origin + duration - last > 0.25:
+        raise ValueError("Incomplete clip")
+    with av.open(str(cut)) as check:
+        video = check.streams.video[0]
+        if abs(video.duration * video.time_base - duration) > 0.25:
+            raise ValueError("Invalid MP4 duration")
+    cut.replace(target)
+
+
+async def download(api, password, channel, start, duration, stream, binary, filename):
+    """Fetch a local-time interval and publish only after validation."""
+    start = start.replace(microsecond=0)
+    end = start + timedelta(seconds=duration)
+    template = xmls.FileInfoListDownload.replace(
+        "<logicChnBitmap>255</logicChnBitmap>", ""
+    )
+    body = template.format(
+        channel=channel,
+        uid="",
+        support_sub=int(stream == "sub"),
+        stream_type=stream + "Stream",
+        time_range=xml_time_range(start - _MARGIN, end + _MARGIN),
+    )
+    bc = ClipConnection(
+        api.host,
+        api.username,
+        password,
+        api,
+        port=api.baichuan.port,
+        connection_type=ConnectionEnum.tcp,
+    )
+    target = Path(filename)
+    temp = await asyncio.to_thread(TemporaryDirectory, dir=target.parent)
+    try:
+        raw = Path(temp.name) / "download.mp4"
+        try:
+            async with asyncio.timeout(duration + 45):
+                await bc.login()
+                chunks = bc.send_payload_stream(
+                    143, body=body, stop_cmd_id=144, lock_per_device=True
+                )
+                async with aclosing(chunks):
+                    epoch = await _receive(chunks, binary, raw)
+        finally:
+            await bc.logout()
+        await asyncio.to_thread(_cut, raw, target, start, duration, epoch)
+    finally:
+        await asyncio.to_thread(temp.cleanup)
