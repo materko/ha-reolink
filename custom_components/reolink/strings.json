@@ -1158,6 +1158,10 @@
           "description": "How long before the moment the video should start.",
           "name": "Pre-roll"
         },
+        "recent_event": {
+          "description": "On firmware 2.x NVRs, use the recorder clock and try an open recording before looking up the file. Use for recent Home Assistant events only.",
+          "name": "Recent event"
+        },
         "stream": {
           "description": "Which recorded stream to use.",
           "name": "Stream"

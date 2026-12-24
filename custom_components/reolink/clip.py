@@ -22,6 +22,12 @@ _KEY = re.compile(rb"00dcH26[45].{4}[\x04-\x40]\x00\x00\x00.{8}(.{4})", re.DOTAL
 _MARGIN = timedelta(seconds=4)
 
 
+def recorder_start(start, now, device_now):
+    """Translate a recent HA timestamp to the NVR wall clock at second precision."""
+    elapsed = round(now.timestamp() - start.timestamp())
+    return device_now - timedelta(seconds=elapsed)
+
+
 class ClipConnection(Baichuan):
     """Match the login response of the pinned library on a dedicated TCP session."""
 

@@ -30,6 +30,10 @@ and cut a frame in half. Since **2026.12.3.2**, the downloader joins overlapping
 blocks before decoding video and audio. It rejects unresolved jumps larger
 than 250 ms before FFmpeg can rewrite the timestamps.
 
+For fresh motion events, `recent_event: true` lets the service read an open
+recording before it appears in the index. It accounts for clock drift between
+Home Assistant and the NVR. Leave it off for existing NVR timestamps.
+
 See [Downloading clips](docs/clips.md) for a service example, recording timing,
 fallback behaviour and verification steps.
 

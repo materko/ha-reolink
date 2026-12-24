@@ -46,6 +46,10 @@ vod_link:
 
 vod_download:
   fields:
+    recent_event:
+      default: false
+      selector:
+        boolean:
     device_id:
       required: true
       selector:

@@ -28,10 +28,28 @@ The recorder needs time to write the footage. The downloader asks for an
 extra four seconds on each side so it can locate a keyframe and trim the
 result. For this example the requested data extends to 34 seconds after the
 event. Allow additional time for storage, transfer and concurrent requests.
-The service first looks up the recording in the recorder's index. An
-unindexed clip can therefore fail before the direct request is sent.
-Check the recorder clock against Home Assistant when clips show the wrong
-moment. Keep retries for recently recorded footage.
+By default, the service looks up the recording in the recorder's index.
+An open recording may be absent from that index for several minutes.
+
+### Recent Home Assistant events
+
+For a firmware 2.x NVR, set `recent_event: true` in the action data and
+pass the original Home Assistant event time in `timestamp`. Wait until
+the post-event footage and the extra margin have been recorded. For the
+38-second example, a first attempt 42 seconds after the event leaves eight
+seconds of slack. Use the same timestamp on retries.
+
+The service reads the recorder clock after acquiring the download lock,
+subtracts the age of the event and the pre-roll, and requests that interval
+via Baichuan before consulting the index. It does not change either clock.
+The returned `start` is in recorder time. On direct success,
+`recording_start` is null because the file was never looked up.
+The indexed RTMP fallback can still fail while the file is open.
+Retry if no file was returned. If the recorder clock was changed since
+the event, the current clock offset may no longer be valid.
+
+Leave this option off for historical timestamps read from the NVR.
+The default is false and other firmware versions retain indexed playback.
 
 ## File boundaries
 

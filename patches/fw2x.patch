@@ -1,9 +1,9 @@
 diff --git a/homeassistant/components/reolink/clip.py b/homeassistant/components/reolink/clip.py
 new file mode 100644
-index 0000000000..cbd201629c
+index 0000000000..70515ca51a
 --- /dev/null
 +++ b/homeassistant/components/reolink/clip.py
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,221 @@
 +"""Time-based NVR 2.x clips, isolated from the integration's live connection."""
 +
 +import asyncio
@@ -26,6 +26,12 @@ index 0000000000..cbd201629c
 +# 2.x can start on P frames. Only the I-frame extension carries the epoch.
 +_KEY = re.compile(rb"00dcH26[45].{4}[\x04-\x40]\x00\x00\x00.{8}(.{4})", re.DOTALL)
 +_MARGIN = timedelta(seconds=4)
++
++
++def recorder_start(start, now, device_now):
++    """Translate a recent HA timestamp to the NVR wall clock at second precision."""
++    elapsed = round(now.timestamp() - start.timestamp())
++    return device_now - timedelta(seconds=elapsed)
 +
 +
 +class ClipConnection(Baichuan):
@@ -359,7 +365,7 @@ index db68d511ef..07412c65f9 100644
              translation_domain=DOMAIN,
              translation_key="unknown_media_item",
 diff --git a/homeassistant/components/reolink/services.py b/homeassistant/components/reolink/services.py
-index f4d5e38a6f..36ffbcfc0a 100644
+index f4d5e38a6f..eefab61285 100644
 --- a/homeassistant/components/reolink/services.py
 +++ b/homeassistant/components/reolink/services.py
 @@ -1,25 +1,50 @@
@@ -406,7 +412,7 @@ index f4d5e38a6f..36ffbcfc0a 100644
  from homeassistant.helpers.template import Template
 +from homeassistant.util import dt as dt_util, slugify
  
-+from .clip import download
++from .clip import download, recorder_start
  from .const import DOMAIN, SUPPORT_PTZ_SPEED
  from .host import ReolinkHost
 -from .util import get_device_uid_and_ch, raise_translated_error
@@ -428,11 +434,12 @@ index f4d5e38a6f..36ffbcfc0a 100644
  
  
  class ReolinkServiceArgument(StrEnum):
-@@ -40,6 +67,21 @@ class ReolinkServiceArgument(StrEnum):
+@@ -40,6 +67,22 @@ class ReolinkServiceArgument(StrEnum):
      RINGTONE = "ringtone"
      TIMESTAMP = "timestamp"
      FILENAME = "filename"
 +    PRE_ROLL = "pre_roll"
++    RECENT_EVENT = "recent_event"
 +    STREAM = "stream"
 +    DURATION = "duration"
 +
@@ -450,18 +457,14 @@ index f4d5e38a6f..36ffbcfc0a 100644
  
  
  def _write_image(to_file: str, image: bytes) -> None:
-@@ -101,6 +143,210 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
+@@ -101,6 +144,224 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
          await chime.play(ChimeToneEnum[ringtone].value)
  
  
-+async def _async_locate_recording(
++def _clip_request(
 +    service_call: ServiceCall,
-+) -> tuple[dr.DeviceEntry, ConfigEntry, ReolinkHost, int, datetime, VOD_file]:
-+    """Find the recording covering the requested moment.
-+
-+    The recorder holds hours of continuous video, so reaching the footage behind an
-+    alarm means locating the block the moment falls in.
-+    """
++) -> tuple[dr.DeviceEntry, ConfigEntry, ReolinkHost, int, datetime]:
++    """Resolve the camera and local start without consulting the index."""
 +    service_data = service_call.data
 +    device, config_entry = service.async_get_device_and_config_entry(
 +        service_call.hass, DOMAIN, service_data[CommonServiceArgument.DEVICE_ID]
@@ -478,12 +481,18 @@ index f4d5e38a6f..36ffbcfc0a 100644
 +            translation_placeholders={"device_name": str(device.name)},
 +        )
 +
-+    stream = service_data[ReolinkServiceArgument.STREAM]
 +    timestamp = service_data.get(ReolinkServiceArgument.TIMESTAMP) or dt_util.now()
 +    moment = dt_util.as_local(timestamp) - timedelta(
 +        seconds=service_data[ReolinkServiceArgument.PRE_ROLL]
 +    )
 +
++    return device, config_entry, host, channel, moment
++
++
++async def _async_find_recording(
++    device: dr.DeviceEntry, host: ReolinkHost, channel: int, moment: datetime, stream: str
++) -> VOD_file:
++    """Locate a recording for indexed playback or RTMP fallback."""
 +    # A search may not span two calendar months on every firmware, so never reach
 +    # back past the start of the month the moment falls in.
 +    month_start = moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -507,16 +516,15 @@ index f4d5e38a6f..36ffbcfc0a 100644
 +            },
 +        )
 +
-+    return device, config_entry, host, channel, moment, recording
++    return recording
 +
 +
 +@raise_translated_error
 +async def _async_vod_link(service_call: ServiceCall) -> ServiceResponse:
 +    """Return a link that plays the recording covering a given moment."""
-+    _device, config_entry, _host, channel, moment, recording = (
-+        await _async_locate_recording(service_call)
-+    )
++    device, config_entry, host, channel, moment = _clip_request(service_call)
 +    stream = service_call.data[ReolinkServiceArgument.STREAM]
++    recording = await _async_find_recording(device, host, channel, moment, stream)
 +
 +    # The media source derives the seek offset from the difference between this start
 +    # time and the start of the block, so naming the moment here starts playback there.
@@ -545,9 +553,7 @@ index f4d5e38a6f..36ffbcfc0a 100644
 +    having to keep a preloaded stream running. The clip is "duration" long in total
 +    and "pre_roll" of that sits before the moment.
 +    """
-+    device, _config_entry, host, channel, moment, recording = (
-+        await _async_locate_recording(service_call)
-+    )
++    device, config_entry, host, channel, moment = _clip_request(service_call)
 +    service_data = service_call.data
 +    stream_res = service_data[ReolinkServiceArgument.STREAM]
 +    duration = service_data[ReolinkServiceArgument.DURATION]
@@ -573,12 +579,23 @@ index f4d5e38a6f..36ffbcfc0a 100644
 +        partial(os.makedirs, os.path.dirname(video_path), exist_ok=True)
 +    )
 +
-+    if host.api.is_nvr and host.api.firmware_v2:
-+        try:
-+            async with host.clip_lock:
++    direct = host.api.is_nvr and host.api.firmware_v2
++    recent = direct and service_data[ReolinkServiceArgument.RECENT_EVENT]
++    recording = None
++    if not recent:
++        recording = await _async_find_recording(device, host, channel, moment, stream_res)
++
++    if direct:
++        async with host.clip_lock:
++            if recent:
++                # The recorder indexes an open file late. Map the event's age
++                # onto its current clock without changing the recorder or HA.
++                device_now = await host.api.async_get_time()
++                moment = recorder_start(moment, dt_util.now(), device_now)
++            try:
 +                await download(
 +                    host.api,
-+                    _config_entry.data[CONF_PASSWORD],
++                    config_entry.data[CONF_PASSWORD],
 +                    channel,
 +                    moment,
 +                    duration,
@@ -586,21 +603,25 @@ index f4d5e38a6f..36ffbcfc0a 100644
 +                    get_ffmpeg_manager(hass).binary,
 +                    video_path,
 +                )
-+        except Exception as err:  # noqa: BLE001
-+            # Keep the existing RTMP path for devices without a working cut API.
-+            _LOGGER.warning(
-+                "Baichuan clip failed on channel %s (%s), using RTMP",
-+                channel, type(err).__name__,
-+            )
-+        else:
-+            return {
-+                "filename": video_path,
-+                "start": moment.isoformat(timespec="seconds"),
-+                "duration": duration,
-+                "recording_start": recording.start_time.isoformat(timespec="seconds"),
-+                "method": "baichuan",
-+            }
++            except Exception as err:  # noqa: BLE001
++                _LOGGER.warning(
++                    "Baichuan clip failed on channel %s (%s), trying indexed playback",
++                    channel, type(err).__name__,
++                )
++            else:
++                return {
++                    "filename": video_path,
++                    "start": moment.isoformat(timespec="seconds"),
++                    "duration": duration,
++                    "recording_start": (
++                        recording.start_time.isoformat(timespec="seconds")
++                        if recording is not None else None
++                    ),
++                    "method": "baichuan",
++                }
 +
++    if recording is None:
++        recording = await _async_find_recording(device, host, channel, moment, stream_res)
 +    filename = recording.file_name
 +    vod_type = get_vod_type(host, filename)
 +    seek = get_seek(filename, to_reolink_time_id(moment))
@@ -661,7 +682,7 @@ index f4d5e38a6f..36ffbcfc0a 100644
  @callback
  def async_setup_services(hass: HomeAssistant) -> None:
      """Set up Reolink services."""
-@@ -118,6 +364,42 @@ def async_setup_services(hass: HomeAssistant) -> None:
+@@ -118,6 +379,43 @@ def async_setup_services(hass: HomeAssistant) -> None:
              }
          ),
      )
@@ -693,6 +714,7 @@ index f4d5e38a6f..36ffbcfc0a 100644
 +                probatio.Optional(ReolinkServiceArgument.DURATION, default=30): probatio.All(
 +                    cv.positive_int, probatio.Range(min=1, max=600)
 +                ),
++                probatio.Optional(ReolinkServiceArgument.RECENT_EVENT, default=False): cv.boolean,
 +                probatio.Optional(ReolinkServiceArgument.FILENAME): cv.string,
 +                probatio.Optional(ReolinkServiceArgument.STREAM, default="sub"): probatio.In(
 +                    ["sub", "main"]
@@ -705,10 +727,10 @@ index f4d5e38a6f..36ffbcfc0a 100644
          hass,
          DOMAIN,
 diff --git a/homeassistant/components/reolink/services.yaml b/homeassistant/components/reolink/services.yaml
-index 6cdf81a0cf..eb4297f3c9 100644
+index 6cdf81a0cf..38738f5631 100644
 --- a/homeassistant/components/reolink/services.yaml
 +++ b/homeassistant/components/reolink/services.yaml
-@@ -17,6 +17,72 @@ ptz_move:
+@@ -17,6 +17,76 @@ ptz_move:
            max: 64
            step: 1
  
@@ -741,6 +763,10 @@ index 6cdf81a0cf..eb4297f3c9 100644
 +
 +vod_download:
 +  fields:
++    recent_event:
++      default: false
++      selector:
++        boolean:
 +    device_id:
 +      required: true
 +      selector:
@@ -782,7 +808,7 @@ index 6cdf81a0cf..eb4297f3c9 100644
    fields:
      device_id:
 diff --git a/homeassistant/components/reolink/strings.json b/homeassistant/components/reolink/strings.json
-index b9f119e40f..1ffe702bf6 100644
+index b9f119e40f..6f1faa494c 100644
 --- a/homeassistant/components/reolink/strings.json
 +++ b/homeassistant/components/reolink/strings.json
 @@ -991,6 +991,21 @@
@@ -807,7 +833,7 @@ index b9f119e40f..1ffe702bf6 100644
      "subscription_error": {
        "message": "Error during ONVIF subscription: {err}"
      },
-@@ -1123,6 +1138,58 @@
+@@ -1123,6 +1138,62 @@
          }
        },
        "name": "Take camera snapshot from past"
@@ -830,6 +856,10 @@ index b9f119e40f..1ffe702bf6 100644
 +        "pre_roll": {
 +          "description": "How long before the moment the video should start.",
 +          "name": "Pre-roll"
++        },
++        "recent_event": {
++          "description": "On firmware 2.x NVRs, use the recorder clock and try an open recording before looking up the file. Use for recent Home Assistant events only.",
++          "name": "Recent event"
 +        },
 +        "stream": {
 +          "description": "Which recorded stream to use.",
