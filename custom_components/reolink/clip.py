@@ -39,6 +39,56 @@ class ClipConnection(Baichuan):
         return await super().send(cmd_id, *args, **kwargs)
 
 
+async def _join_recordings(chunks):
+    """Replace overlapping disk blocks at 2.x recording boundaries.
+
+    Following a 32-byte stream header the recorder sends 512 KiB blocks.
+    At a file switch it can resend several blocks, starting mid-frame. The
+    earlier copy can end in padding or a truncated frame. Keep the new copy
+    from the beginning of the overlap, including its audio.
+    """
+    block_size = 512 * 1024
+    pending = bytearray()
+    header = True
+    recent = []
+    async for part in chunks:
+        pending.extend(part)
+        if header:
+            if len(pending) < 32:
+                continue
+            yield bytes(pending[:32])
+            del pending[:32]
+            header = False
+        while len(pending) >= block_size:
+            block = bytes(pending[:block_size])
+            del pending[:block_size]
+            # Require a long, non-constant match, independent of packet splits.
+            prefix = block[:65536]
+            if prefix.count(prefix[:1]) < len(prefix) // 2:
+                for i, previous in enumerate(recent):
+                    if previous.startswith(prefix):
+                        del recent[i:]
+                        break
+            recent.append(block)
+            if len(recent) > 8:
+                yield recent.pop(0)
+    for block in recent:
+        yield block
+    if pending:
+        yield bytes(pending)
+
+
+class ClipStream(MediaStream):
+    """Reject unresolved time jumps before FFmpeg rewrites the timestamps."""
+
+    def decode_chunk(self, chunk: bytes, final: bool = True) -> None:
+        super().decode_chunk(chunk, final)
+        for previous, current in zip(self.frame_us, self.frame_us[1:], strict=False):
+            # The recorder's microsecond counter wraps at 32 bits.
+            if (current - previous) & 0xFFFFFFFF > 250_000:
+                raise ValueError("Discontinuous source video")
+
+
 async def _receive(chunks, binary, raw):
     """Stream to disk, retaining only enough bytes for a split frame header."""
     epoch = None
@@ -46,7 +96,7 @@ async def _receive(chunks, binary, raw):
     async def observe():
         nonlocal epoch
         tail = b""
-        async for part in chunks:
+        async for part in _join_recordings(chunks):
             if epoch is None:
                 block = tail + part
                 if match := _KEY.search(block):
@@ -54,7 +104,7 @@ async def _receive(chunks, binary, raw):
                 tail = block[-27:]
             yield part
 
-    stream = MediaStream()
+    stream = ClipStream()
     target = await asyncio.to_thread(raw.open, "wb")
     try:
         async with aclosing(stream.stream_mp4(observe(), binary)) as mp4:
