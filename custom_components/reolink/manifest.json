@@ -38,5 +38,5 @@
   "requirements": [
     "reolink-aio @ git+https://github.com/materko/reolink_aio@0ec3bb8e638807cc2dd381e2b63f791eaf1acc84"
   ],
-  "version": "2026.12.3.5"
+  "version": "2026.12.3.6"
 }
