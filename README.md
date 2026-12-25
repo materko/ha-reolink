@@ -11,6 +11,14 @@ prefers a custom integration over the one shipped with it.
 
 Verified on an **RLN8-410-E** (hardware H3MB16, firmware `v2.0.0.269_20042901`).
 
+## Recent motion clips
+
+For a wired camera, start `reolink.clip_buffer` with its device ID and
+`enabled: true` at Home Assistant startup. With `recent_event: true` and
+`stream: sub`, downloads use the in-memory RTSP stream first. This avoids
+waiting for the recorder to index an open file. See [setup, memory limits
+and fallback behavior](docs/clips.md#live-substream-buffer).
+
 ## What is patched
 
 For firmware 2.x NVRs, `reolink.vod_download` uses Baichuan DownloadByTime

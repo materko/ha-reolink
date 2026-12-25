@@ -124,6 +124,7 @@ class ReolinkHost:
         self.hls_playback: ReolinkHlsPlayback | None = None
         self._hls_playback_lock = asyncio.Lock()
         self.clip_lock = asyncio.Lock()
+        self.clip_buffers = {}
         self.starting: bool = True
         self.privacy_mode: bool | None = None
         self.credential_errors: int = 0
@@ -641,6 +642,12 @@ class ReolinkHost:
 
     async def stop(self, *_: Any) -> None:
         """Disconnect the API."""
+        tasks = [task for _, task in self.clip_buffers.values()]
+        self.clip_buffers.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         if self._cancel_poll is not None:
             self._cancel_poll()
             self._cancel_poll = None

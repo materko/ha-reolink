@@ -2,7 +2,7 @@
 
 import runpy
 import unittest
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 module = runpy.run_path(
@@ -52,3 +52,25 @@ class EventClockTest(unittest.TestCase):
         for minute in ("30", "31"):
             now = datetime.fromisoformat(f"2026-01-15T10:{minute}:42+01:00")
             self.assertEqual(recorder_start(start, now, now), start)
+
+
+class LiveBufferTest(unittest.IsolatedAsyncioTestCase):
+    async def test_warmup_and_missing_tail(self):
+        buffer = module["RecentStream"]()
+        start = datetime.fromtimestamp(100, UTC)
+        for parts in ([], [(101, 140, b"")], [(98, 137, b"")]):
+            buffer.parts.clear()
+            buffer.parts.extend(parts)
+            with self.assertRaises(ValueError):
+                await buffer.save(start, 38, "unused.mp4")
+
+    async def test_recent_window(self):
+        from unittest.mock import Mock
+
+        buffer = module["RecentStream"]()
+        buffer._write = Mock()
+        buffer.parts.extend((t, t + 4, b"") for t in range(90, 160, 4))
+        await buffer.save(datetime.fromtimestamp(100, UTC), 38, "unused.mp4")
+        selected = buffer._write.call_args.args[1]
+        self.assertEqual(selected[0][0], 98)
+        self.assertEqual(selected[-1][1], 142)

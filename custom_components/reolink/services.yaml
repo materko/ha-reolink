@@ -44,6 +44,19 @@ vod_link:
             - sub
             - main
 
+clip_buffer:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          filter:
+            integration: reolink
+    enabled:
+      required: true
+      selector:
+        boolean:
+
 vod_download:
   fields:
     recent_event:

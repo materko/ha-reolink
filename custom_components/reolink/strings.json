@@ -1139,6 +1139,14 @@
       },
       "name": "Take camera snapshot from past"
     },
+    "clip_buffer": {
+      "name": "Buffer recent clips",
+      "description": "Keep a short RTSP substream in memory for recent events on a firmware 2.x NVR.",
+      "fields": {
+        "device_id": {"name": "Camera", "description": "Camera to buffer."},
+        "enabled": {"name": "Enabled", "description": "Start buffering or stop and release the stream."}
+      }
+    },
     "vod_download": {
       "description": "Saves a recording from the device to Home Assistant, starting a chosen number of seconds before a given moment.",
       "fields": {

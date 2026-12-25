@@ -3,6 +3,8 @@
 import asyncio
 import re
 import struct
+import time
+from collections import deque
 from contextlib import aclosing
 from datetime import timedelta
 from pathlib import Path
@@ -219,3 +221,116 @@ async def download(api, password, channel, start, duration, stream, binary, file
         await asyncio.to_thread(_cut, raw, target, start, duration, epoch)
     finally:
         await asyncio.to_thread(temp.cleanup)
+
+
+class RecentStream:
+    """Bounded, in-memory RTSP substream fragments for one wired channel."""
+
+    def __init__(self):
+        self.parts = deque(maxlen=256)
+        self.header = b""
+
+    async def run(self, binary, url):
+        while True:
+            try:
+                await self._read(binary, url)
+            except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
+                pass
+            finally:
+                self.parts.clear()
+                self.header = b""
+            await asyncio.sleep(5)
+
+    async def _read(self, binary, url):
+        proc = await asyncio.create_subprocess_exec(
+            binary,
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-rtsp_transport",
+            "tcp",
+            "-i",
+            url,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-flush_packets",
+            "1",
+            "-f",
+            "mp4",
+            "pipe:1",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            pending = b""
+            previous = None
+            while True:
+                async with asyncio.timeout(18):
+                    box = await proc.stdout.readexactly(8)
+                    size = int.from_bytes(box[:4], "big")
+                    if not 8 <= size <= 4 * 1024 * 1024:
+                        raise ValueError("Invalid fragment size")
+                    data = box + await proc.stdout.readexactly(size - 8)
+                if box[4:] in (b"ftyp", b"moov"):
+                    self.header += data
+                elif box[4:] == b"moof":
+                    pending = data
+                elif box[4:] == b"mdat" and pending:
+                    now = time.time()
+                    if previous is not None and not 0 < now - previous <= 10:
+                        self.parts.clear()
+                        previous = None
+                    if previous is not None:
+                        self.parts.append((previous, now, pending + data))
+                    pending = b""
+                    previous = now
+                    while self.parts and (
+                        now - self.parts[0][0] > 85
+                        or sum(len(p[2]) for p in self.parts) > 8388608
+                    ):
+                        self.parts.popleft()
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await proc.communicate()
+
+    async def save(self, start, duration, target):
+        stamp = start.timestamp()
+        parts = [p for p in self.parts if p[1] > stamp and p[0] < stamp + duration + 2]
+        if not parts or parts[0][0] > stamp or parts[-1][1] < stamp + duration:
+            raise ValueError("Outside live buffer")
+        await asyncio.to_thread(
+            self._write, self.header, parts, start, duration, Path(target)
+        )
+
+    @staticmethod
+    def _write(header, parts, start, duration, target):
+        with TemporaryDirectory(dir=target.parent) as tmp:
+            raw = Path(tmp) / "live.mp4"
+            raw.write_bytes(header + b"".join(p[2] for p in parts))
+            import av
+
+            with av.open(str(raw)) as src:
+                video = src.streams.video[0]
+                pts = [
+                    float(p.pts * p.time_base)
+                    for p in src.demux(video)
+                    if p.pts is not None
+                ]
+                if (
+                    not pts
+                    or abs((pts[-1] - pts[0]) - (parts[-1][1] - parts[0][0])) > 1
+                ):
+                    raise ValueError("Live stream clock discontinuity")
+            _cut(raw, target, start, duration, parts[0][0])

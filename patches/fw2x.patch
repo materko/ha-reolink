@@ -1,14 +1,16 @@
 diff --git a/homeassistant/components/reolink/clip.py b/homeassistant/components/reolink/clip.py
 new file mode 100644
-index 0000000000..70515ca51a
+index 0000000000..bc0370609b
 --- /dev/null
 +++ b/homeassistant/components/reolink/clip.py
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,336 @@
 +"""Time-based NVR 2.x clips, isolated from the integration's live connection."""
 +
 +import asyncio
 +import re
 +import struct
++import time
++from collections import deque
 +from contextlib import aclosing
 +from datetime import timedelta
 +from pathlib import Path
@@ -225,18 +227,145 @@ index 0000000000..70515ca51a
 +        await asyncio.to_thread(_cut, raw, target, start, duration, epoch)
 +    finally:
 +        await asyncio.to_thread(temp.cleanup)
++
++
++class RecentStream:
++    """Bounded, in-memory RTSP substream fragments for one wired channel."""
++
++    def __init__(self):
++        self.parts = deque(maxlen=256)
++        self.header = b""
++
++    async def run(self, binary, url):
++        while True:
++            try:
++                await self._read(binary, url)
++            except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
++                pass
++            finally:
++                self.parts.clear()
++                self.header = b""
++            await asyncio.sleep(5)
++
++    async def _read(self, binary, url):
++        proc = await asyncio.create_subprocess_exec(
++            binary,
++            "-nostdin",
++            "-loglevel",
++            "error",
++            "-rtsp_transport",
++            "tcp",
++            "-i",
++            url,
++            "-map",
++            "0:v:0",
++            "-map",
++            "0:a:0?",
++            "-c:v",
++            "copy",
++            "-c:a",
++            "aac",
++            "-movflags",
++            "frag_keyframe+empty_moov+default_base_moof",
++            "-flush_packets",
++            "1",
++            "-f",
++            "mp4",
++            "pipe:1",
++            stdout=asyncio.subprocess.PIPE,
++            stderr=asyncio.subprocess.DEVNULL,
++        )
++        try:
++            pending = b""
++            previous = None
++            while True:
++                async with asyncio.timeout(18):
++                    box = await proc.stdout.readexactly(8)
++                    size = int.from_bytes(box[:4], "big")
++                    if not 8 <= size <= 4 * 1024 * 1024:
++                        raise ValueError("Invalid fragment size")
++                    data = box + await proc.stdout.readexactly(size - 8)
++                if box[4:] in (b"ftyp", b"moov"):
++                    self.header += data
++                elif box[4:] == b"moof":
++                    pending = data
++                elif box[4:] == b"mdat" and pending:
++                    now = time.time()
++                    if previous is not None and not 0 < now - previous <= 10:
++                        self.parts.clear()
++                        previous = None
++                    if previous is not None:
++                        self.parts.append((previous, now, pending + data))
++                    pending = b""
++                    previous = now
++                    while self.parts and (
++                        now - self.parts[0][0] > 85
++                        or sum(len(p[2]) for p in self.parts) > 8388608
++                    ):
++                        self.parts.popleft()
++        finally:
++            if proc.returncode is None:
++                try:
++                    proc.kill()
++                except ProcessLookupError:
++                    pass
++            await proc.communicate()
++
++    async def save(self, start, duration, target):
++        stamp = start.timestamp()
++        parts = [p for p in self.parts if p[1] > stamp and p[0] < stamp + duration + 2]
++        if not parts or parts[0][0] > stamp or parts[-1][1] < stamp + duration:
++            raise ValueError("Outside live buffer")
++        await asyncio.to_thread(
++            self._write, self.header, parts, start, duration, Path(target)
++        )
++
++    @staticmethod
++    def _write(header, parts, start, duration, target):
++        with TemporaryDirectory(dir=target.parent) as tmp:
++            raw = Path(tmp) / "live.mp4"
++            raw.write_bytes(header + b"".join(p[2] for p in parts))
++            import av
++
++            with av.open(str(raw)) as src:
++                video = src.streams.video[0]
++                pts = [
++                    float(p.pts * p.time_base)
++                    for p in src.demux(video)
++                    if p.pts is not None
++                ]
++                if (
++                    not pts
++                    or abs((pts[-1] - pts[0]) - (parts[-1][1] - parts[0][0])) > 1
++                ):
++                    raise ValueError("Live stream clock discontinuity")
++            _cut(raw, target, start, duration, parts[0][0])
 diff --git a/homeassistant/components/reolink/host.py b/homeassistant/components/reolink/host.py
-index 3999dd32ff..f8b69898e7 100644
+index 3999dd32ff..859e7a7fb7 100644
 --- a/homeassistant/components/reolink/host.py
 +++ b/homeassistant/components/reolink/host.py
-@@ -123,6 +123,7 @@ class ReolinkHost:
+@@ -123,6 +123,8 @@ class ReolinkHost:
  
          self.hls_playback: ReolinkHlsPlayback | None = None
          self._hls_playback_lock = asyncio.Lock()
 +        self.clip_lock = asyncio.Lock()
++        self.clip_buffers = {}
          self.starting: bool = True
          self.privacy_mode: bool | None = None
          self.credential_errors: int = 0
+@@ -640,6 +642,12 @@ class ReolinkHost:
+ 
+     async def stop(self, *_: Any) -> None:
+         """Disconnect the API."""
++        tasks = [task for _, task in self.clip_buffers.values()]
++        self.clip_buffers.clear()
++        for task in tasks:
++            task.cancel()
++        if tasks:
++            await asyncio.gather(*tasks, return_exceptions=True)
+         if self._cancel_poll is not None:
+             self._cancel_poll()
+             self._cancel_poll = None
 diff --git a/homeassistant/components/reolink/media_source.py b/homeassistant/components/reolink/media_source.py
 index db68d511ef..07412c65f9 100644
 --- a/homeassistant/components/reolink/media_source.py
@@ -365,7 +494,7 @@ index db68d511ef..07412c65f9 100644
              translation_domain=DOMAIN,
              translation_key="unknown_media_item",
 diff --git a/homeassistant/components/reolink/services.py b/homeassistant/components/reolink/services.py
-index f4d5e38a6f..eefab61285 100644
+index f4d5e38a6f..cc0b7539c2 100644
 --- a/homeassistant/components/reolink/services.py
 +++ b/homeassistant/components/reolink/services.py
 @@ -1,25 +1,50 @@
@@ -412,7 +541,7 @@ index f4d5e38a6f..eefab61285 100644
  from homeassistant.helpers.template import Template
 +from homeassistant.util import dt as dt_util, slugify
  
-+from .clip import download, recorder_start
++from .clip import RecentStream, download, recorder_start
  from .const import DOMAIN, SUPPORT_PTZ_SPEED
  from .host import ReolinkHost
 -from .util import get_device_uid_and_ch, raise_translated_error
@@ -425,16 +554,17 @@ index f4d5e38a6f..eefab61285 100644
  
  if TYPE_CHECKING:
      from .camera import ReolinkCamera
-@@ -31,6 +56,8 @@ class ReolinkService(StrEnum):
+@@ -31,6 +56,9 @@ class ReolinkService(StrEnum):
      PTZ_MOVE = "ptz_move"
      PLAY_CHIME = "play_chime"
      SNAPSHOT_PAST = "snapshot_past"
 +    VOD_LINK = "vod_link"
 +    VOD_DOWNLOAD = "vod_download"
++    CLIP_BUFFER = "clip_buffer"
  
  
  class ReolinkServiceArgument(StrEnum):
-@@ -40,6 +67,22 @@ class ReolinkServiceArgument(StrEnum):
+@@ -40,6 +68,22 @@ class ReolinkServiceArgument(StrEnum):
      RINGTONE = "ringtone"
      TIMESTAMP = "timestamp"
      FILENAME = "filename"
@@ -457,7 +587,7 @@ index f4d5e38a6f..eefab61285 100644
  
  
  def _write_image(to_file: str, image: bytes) -> None:
-@@ -101,6 +144,224 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
+@@ -101,6 +145,267 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
          await chime.play(ChimeToneEnum[ringtone].value)
  
  
@@ -483,7 +613,7 @@ index f4d5e38a6f..eefab61285 100644
 +
 +    timestamp = service_data.get(ReolinkServiceArgument.TIMESTAMP) or dt_util.now()
 +    moment = dt_util.as_local(timestamp) - timedelta(
-+        seconds=service_data[ReolinkServiceArgument.PRE_ROLL]
++        seconds=service_data.get(ReolinkServiceArgument.PRE_ROLL, 0)
 +    )
 +
 +    return device, config_entry, host, channel, moment
@@ -545,6 +675,35 @@ index f4d5e38a6f..eefab61285 100644
 +
 +
 +@raise_translated_error
++async def _async_clip_buffer(call: ServiceCall) -> None:
++    """Start or stop a rolling substream for a camera on a 2.x recorder."""
++    from homeassistant.components.ffmpeg import get_ffmpeg_manager  # noqa: PLC0415
++
++    _, _, host, channel, _ = _clip_request(call)
++    if not host.api.is_nvr or not host.api.firmware_v2:
++        raise ServiceValidationError("Clip buffering requires a firmware 2.x NVR")
++    async with host.clip_lock:
++        current = host.clip_buffers.get(channel)
++        if not call.data["enabled"]:
++            if current:
++                _, task = host.clip_buffers.pop(channel)
++                task.cancel()
++                await asyncio.gather(task, return_exceptions=True)
++            return
++        if current and not current[1].done():
++            return
++        url = await host.api.get_rtsp_stream_source(channel, "sub", check=False)
++        if not url:
++            raise ServiceValidationError("No RTSP substream available")
++        buffer = RecentStream()
++        task = call.hass.async_create_background_task(
++            buffer.run(get_ffmpeg_manager(call.hass).binary, url),
++            f"Reolink substream {channel}",
++        )
++        host.clip_buffers[channel] = (buffer, task)
++
++
++@raise_translated_error
 +async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
 +    """Copy the recording covering a given moment into Home Assistant.
 +
@@ -581,6 +740,20 @@ index f4d5e38a6f..eefab61285 100644
 +
 +    direct = host.api.is_nvr and host.api.firmware_v2
 +    recent = direct and service_data[ReolinkServiceArgument.RECENT_EVENT]
++    if recent and stream_res == "sub" and channel in host.clip_buffers:
++        buffer, _ = host.clip_buffers[channel]
++        try:
++            await buffer.save(moment, duration, video_path)
++        except Exception as err:  # noqa: BLE001
++            _LOGGER.debug("Live clip unavailable on %s (%s)", channel, type(err).__name__)
++        else:
++            return {
++                "filename": video_path,
++                "start": moment.isoformat(timespec="seconds"),
++                "duration": duration,
++                "recording_start": None,
++                "method": "rtsp_buffer",
++            }
 +    recording = None
 +    if not recent:
 +        recording = await _async_find_recording(device, host, channel, moment, stream_res)
@@ -682,7 +855,7 @@ index f4d5e38a6f..eefab61285 100644
  @callback
  def async_setup_services(hass: HomeAssistant) -> None:
      """Set up Reolink services."""
-@@ -118,6 +379,43 @@ def async_setup_services(hass: HomeAssistant) -> None:
+@@ -118,6 +423,54 @@ def async_setup_services(hass: HomeAssistant) -> None:
              }
          ),
      )
@@ -701,6 +874,17 @@ index f4d5e38a6f..eefab61285 100644
 +            }
 +        ),
 +        supports_response=SupportsResponse.ONLY,
++    )
++    hass.services.async_register(
++        DOMAIN,
++        ReolinkService.CLIP_BUFFER,
++        _async_clip_buffer,
++        schema=probatio.Schema(
++            {
++                probatio.Required(CommonServiceArgument.DEVICE_ID): cv.string,
++                probatio.Required("enabled"): cv.boolean,
++            }
++        ),
 +    )
 +    hass.services.async_register(
 +        DOMAIN,
@@ -727,10 +911,10 @@ index f4d5e38a6f..eefab61285 100644
          hass,
          DOMAIN,
 diff --git a/homeassistant/components/reolink/services.yaml b/homeassistant/components/reolink/services.yaml
-index 6cdf81a0cf..38738f5631 100644
+index 6cdf81a0cf..cb7a72caf8 100644
 --- a/homeassistant/components/reolink/services.yaml
 +++ b/homeassistant/components/reolink/services.yaml
-@@ -17,6 +17,76 @@ ptz_move:
+@@ -17,6 +17,89 @@ ptz_move:
            max: 64
            step: 1
  
@@ -760,6 +944,19 @@ index 6cdf81a0cf..38738f5631 100644
 +          options:
 +            - sub
 +            - main
++
++clip_buffer:
++  fields:
++    device_id:
++      required: true
++      selector:
++        device:
++          filter:
++            integration: reolink
++    enabled:
++      required: true
++      selector:
++        boolean:
 +
 +vod_download:
 +  fields:
@@ -808,7 +1005,7 @@ index 6cdf81a0cf..38738f5631 100644
    fields:
      device_id:
 diff --git a/homeassistant/components/reolink/strings.json b/homeassistant/components/reolink/strings.json
-index b9f119e40f..6f1faa494c 100644
+index b9f119e40f..d775fae789 100644
 --- a/homeassistant/components/reolink/strings.json
 +++ b/homeassistant/components/reolink/strings.json
 @@ -991,6 +991,21 @@
@@ -833,10 +1030,18 @@ index b9f119e40f..6f1faa494c 100644
      "subscription_error": {
        "message": "Error during ONVIF subscription: {err}"
      },
-@@ -1123,6 +1138,62 @@
+@@ -1123,6 +1138,70 @@
          }
        },
        "name": "Take camera snapshot from past"
++    },
++    "clip_buffer": {
++      "name": "Buffer recent clips",
++      "description": "Keep a short RTSP substream in memory for recent events on a firmware 2.x NVR.",
++      "fields": {
++        "device_id": {"name": "Camera", "description": "Camera to buffer."},
++        "enabled": {"name": "Enabled", "description": "Start buffering or stop and release the stream."}
++      }
 +    },
 +    "vod_download": {
 +      "description": "Saves a recording from the device to Home Assistant, starting a chosen number of seconds before a given moment.",

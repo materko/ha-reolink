@@ -80,3 +80,33 @@ so a camera that supplies HEVC requires a compatible player.
    with the pinned library installed and check that the build reproduces
    the component. To roll back, install the previous release in HACS and
    restart Home Assistant.
+
+## Live substream buffer
+
+On firmware 2.x, run this action for each wired camera at HA startup and
+again after reloading the integration. Repeated starts are idempotent.
+
+```yaml
+action: reolink.clip_buffer
+data:
+  device_id: REPLACE_WITH_CAMERA_DEVICE_ID
+  enabled: true
+```
+
+This keeps one TCP RTSP connection and one FFmpeg process per camera.
+Compressed fragments stay in RAM for up to 85 seconds, capped at 8 MiB
+per channel plus process overhead. Set enabled to false to stop. No
+recording is written until a clip is requested. Allow time to gather
+pre-roll and one complete keyframe interval after connecting.
+
+Use the download example above with recent_event set to true and stream
+set to sub. With 8 seconds of pre-roll and 38 seconds total, call it
+42 seconds after motion. A buffered result has method rtsp_buffer and
+start in HA time. Timing is estimated from fragment arrival and includes
+stream latency. Video is copied and audio encoded as AAC.
+
+If the buffer is incomplete or disconnected the normal recorder path
+remains available. On the tested RLN8-410-E, command 143 sometimes rejects
+recent intervals with code 400 and can return 2560 x 1920 even when
+supportSub=1 and streamType=subStream are sent. Recorder fallback can
+therefore be larger or later. Main and historical requests bypass RAM.
