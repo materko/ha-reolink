@@ -48,9 +48,10 @@ Values refresh every ten seconds without additional recorder requests.
 | pullpoint_active | A PullPoint task is running. |
 | pullpoint_excluded | The firmware exclusion applies. An inactive task on its own does not indicate exclusion. |
 | connected_clip_streams | Number of fresh RTSP buffer readers. Attributes enabled and total report the configured reader count and stream channel count. |
-| event_clip_errors_400 | Total 400 responses since this integration instance started. Attributes pullpoint, logout and download give the breakdown. |
+| event_clip_errors_400 | Total 400 responses since this integration instance started. Attributes pullpoint, onvif, logout and download give the breakdown. |
 
-The counter covers ONVIF PullMessages (including HTTP parser 400s),
+The counter covers ONVIF PullMessages, other ONVIF subscription requests
+(including unsubscribe and HTTP parser 400s),
 Baichuan logout (command 2) and clip transfer (143 and 144). It counts
 responses including retries. It does not scan historical logs or count
 unrelated requests. Missing counter support is shown as unknown. Reloading
