@@ -8,6 +8,7 @@ from collections import deque
 from contextlib import aclosing
 from datetime import timedelta
 from pathlib import Path
+from statistics import median
 from tempfile import TemporaryDirectory
 
 from reolink_aio.baichuan.baichuan import (
@@ -223,6 +224,26 @@ async def download(api, password, channel, start, duration, stream, binary, file
         await asyncio.to_thread(temp.cleanup)
 
 
+def live_epoch(parts, keys, last):
+    """Align the first keyframe using multiple fragment boundaries.
+
+    FFmpeg flushes the preceding fragment on a keyframe. Its arrival can
+    be delayed by scheduling or network jitter even when PTS are intact.
+    Keep the stricter endpoint check when fragment boundaries are ambiguous.
+    """
+    if not keys:
+        raise ValueError("Missing MP4 keyframe")
+    if len(keys) != len(parts) or len(keys) < 4:
+        if abs(last - keys[0] - (parts[-1][1] - parts[0][0])) > 1:
+            raise ValueError("Live stream clock discontinuity")
+        return parts[0][0]
+    anchors = [part[0] - (key - keys[0]) for part, key in zip(parts, keys, strict=True)]
+    epoch = median(anchors)
+    if sum(abs(t - epoch) <= 0.75 for t in anchors) * 4 < 3 * len(keys):
+        raise ValueError("Live stream clock discontinuity")
+    return epoch
+
+
 class RecentStream:
     """Bounded, in-memory RTSP substream fragments for one wired channel."""
 
@@ -318,7 +339,9 @@ class RecentStream:
 
     async def save(self, start, duration, target):
         stamp = start.timestamp()
-        parts = [p for p in self.parts if p[1] > stamp and p[0] < stamp + duration + 2]
+        parts = [
+            p for p in self.parts if p[1] > stamp - 2 and p[0] < stamp + duration + 2
+        ]
         if not parts or parts[0][0] > stamp:
             raise ValueError("Missing pre-roll")
         if parts[-1][1] < stamp + duration:
@@ -336,14 +359,13 @@ class RecentStream:
 
             with av.open(str(raw)) as src:
                 video = src.streams.video[0]
-                pts = [
-                    float(p.pts * p.time_base)
-                    for p in src.demux(video)
-                    if p.pts is not None
-                ]
-                if (
-                    not pts
-                    or abs((pts[-1] - pts[0]) - (parts[-1][1] - parts[0][0])) > 1
-                ):
-                    raise ValueError("Live stream clock discontinuity")
-            _cut(raw, target, start, duration, parts[0][0])
+                keys = []
+                last = 0.0
+                for packet in src.demux(video):
+                    if packet.pts is None:
+                        continue
+                    last = float(packet.pts * packet.time_base)
+                    if packet.is_keyframe:
+                        keys.append(last)
+                epoch = live_epoch(parts, keys, last)
+            _cut(raw, target, start, duration, epoch)

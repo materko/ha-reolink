@@ -139,3 +139,23 @@ The last three values start unknown after an integration reload or HA
 restart. Manual downloads count too. Historical requests clear the delay
 because their clock can differ. These diagnostics describe the download
 before any separate duration check or notification.
+
+### Clock alignment and fallback diagnostics
+
+RTSP fragments can arrive late even if the frames are continuous. For
+clips covering at least four complete keyframe intervals, the reader
+estimates the start from the median of the fragment arrival times aligned
+to video timestamps. At least 75% of the estimates must agree within
+750 ms. Gaps in the source video and truncated output still fail validation.
+Short or ambiguous inputs retain the endpoint consistency check.
+
+The Clip connection sensor exposes last_fallback for the current reader.
+It records the last rejected RAM request, including manual tests. It can
+remain populated after a later success. Missing pre-roll is expected for
+events older than the buffer or immediately after starting the reader.
+A disabled reader uses the recorder directly.
+
+Successful recent 2.x downloads fire a reolink_clip_saved event with
+device_id, filename (basename), saved (Unix seconds), delay (seconds),
+method and fallback. Filter by device and naming convention when building
+motion-only statistics. The event fires before external verification.

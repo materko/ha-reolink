@@ -91,3 +91,14 @@ class LiveBufferTest(unittest.IsolatedAsyncioTestCase):
         left.parts.append((50, 54, b"a"))
         self.assertEqual(left.health(55), ("connected", 4))
         self.assertEqual(right.health(55), ("starting", 0))
+
+
+class TimingTest(unittest.TestCase):
+    def test_isolated_late_fragment(self):
+        parts = [(t, t + 4, b"") for t in [101.3, 104, 108, 112, 116]]
+        self.assertEqual(module["live_epoch"](parts, [1, 5, 9, 13, 17], 20.9), 100)
+
+    def test_clock_step(self):
+        parts = [(t, t + 4, b"") for t in [100, 104, 108, 116, 120, 124]]
+        with self.assertRaises(ValueError):
+            module["live_epoch"](parts, [1, 5, 9, 13, 17, 21], 24.9)
