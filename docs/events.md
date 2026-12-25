@@ -33,3 +33,30 @@ Confirm motion on the camera's binary sensor. Clip method and RTSP buffer
 health describe video retrieval and are independent of motion delivery.
 Run `python3.14 tests/events_ha.py` for isolated selection, recovery and
 shutdown checks. The tests mock the recorder and Home Assistant scheduler.
+
+## Recorder entities
+
+These diagnostics belong to the recorder device. Home Assistant generates
+the entity IDs using the device name. The keys below are suffixes.
+Values refresh every ten seconds without additional recorder requests.
+
+| Key | Meaning |
+| --- | --- |
+| nvr_online | The last coordinator update succeeded and the API session is active. Fast polling alone does not imply a disconnected NVR. |
+| event_connection | tcp_push, webhook_push, onvif_push, onvif_long_polling or fast_polling. This is the selected event path, independent of video. |
+| baichuan_events | The event library reports active Baichuan delivery. A TCP socket by itself is insufficient. |
+| pullpoint_active | A PullPoint task is running. |
+| pullpoint_excluded | The firmware exclusion applies. An inactive task on its own does not indicate exclusion. |
+| connected_clip_streams | Number of fresh RTSP buffer readers. Attributes enabled and total report the configured reader count and stream channel count. |
+| event_clip_errors_400 | Total 400 responses since this integration instance started. Attributes pullpoint, logout and download give the breakdown. |
+
+The counter covers ONVIF PullMessages (including HTTP parser 400s),
+Baichuan logout (command 2) and clip transfer (143 and 144). It counts
+responses including retries. It does not scan historical logs or count
+unrelated requests. Missing counter support is shown as unknown. Reloading
+the integration or restarting Home Assistant resets the counters.
+
+While waiting for the first alarm, a recorder can be online with video
+buffering and fast_polling selected. Check the event connection after a
+real motion trigger. For a dashboard, display the transport and both
+PullPoint flags separately and compare fresh streams with enabled readers.

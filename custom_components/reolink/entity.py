@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import override
 
 from reolink_aio.api import DUAL_LENS_DUAL_MOTION_MODELS, Chime, Host
@@ -14,6 +15,7 @@ from homeassistant.helpers.device_registry import (
     DeviceInfo,
 )
 from homeassistant.helpers.entity import EntityDescription
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
@@ -371,3 +373,24 @@ class ReolinkChimeCoordinatorEntity(ReolinkChannelCoordinatorEntity):
     def available(self) -> bool:
         """Return True if entity is available."""
         return self._chime.online and super().available
+
+
+class RecorderDiagnosticEntity(ReolinkHostCoordinatorEntity):
+    """Refresh local diagnostic values without requesting a device update."""
+
+    def __init__(self, data, description):
+        self.entity_description = description
+        super().__init__(data)
+
+    @override
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_track_time_interval(
+                self.hass, self._refresh_local, timedelta(seconds=10)
+            )
+        )
+
+    @callback
+    def _refresh_local(self, now):
+        self.async_write_ha_state()

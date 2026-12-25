@@ -50,6 +50,10 @@
   },
   "entity": {
     "binary_sensor": {
+      "nvr_online": {"name": "NVR online"},
+      "baichuan_events": {"name": "Baichuan events"},
+      "pullpoint_active": {"name": "PullPoint active"},
+      "pullpoint_excluded": {"name": "PullPoint excluded"},
       "animal": {
         "name": "Animal",
         "state": {
@@ -770,6 +774,18 @@
       }
     },
     "sensor": {
+      "event_connection": {
+        "name": "Event connection",
+        "state": {
+          "tcp_push": "TCP push",
+          "webhook_push": "Webhook push",
+          "onvif_push": "ONVIF push",
+          "onvif_long_polling": "ONVIF long polling",
+          "fast_polling": "Fast polling"
+        }
+      },
+      "connected_clip_streams": {"name": "Connected clip streams"},
+      "event_clip_errors_400": {"name": "Event clip errors 400"},
       "clip_connection": {
         "name": "Clip connection",
         "state": {

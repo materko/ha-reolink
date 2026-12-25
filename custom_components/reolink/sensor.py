@@ -28,6 +28,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
 
 from .entity import (
+    RecorderDiagnosticEntity,
     ReolinkChannelCoordinatorEntity,
     ReolinkChannelEntityDescription,
     ReolinkHostCoordinatorEntity,
@@ -223,7 +224,7 @@ async def async_setup_entry(
     reolink_data: ReolinkData = config_entry.runtime_data
 
     entities: list[
-        ReolinkSensorEntity | ReolinkHostSensorEntity | ReolinkHddSensorEntity | ClipSensor
+        ReolinkSensorEntity | ReolinkHostSensorEntity | ReolinkHddSensorEntity | ClipSensor | RecorderMetric
     ] = [
         ReolinkSensorEntity(reolink_data, channel, entity_description)
         for entity_description in SENSORS
@@ -248,6 +249,7 @@ async def async_setup_entry(
             for channel in host.api.stream_channels
             for description in CLIP_SENSORS
         )
+        entities.extend(RecorderMetric(reolink_data, d) for d in RECORDER_METRICS)
     async_add_entities(entities)
 
 
@@ -415,3 +417,72 @@ class ClipSensor(ReolinkChannelCoordinatorEntity, SensorEntity):
     @callback
     def _refresh(self, now):
         self.async_write_ha_state()
+
+
+@dataclass(frozen=True, kw_only=True)
+class RecorderMetricDescription(SensorEntityDescription, ReolinkHostEntityDescription):
+    """Local recorder telemetry."""
+
+    entity_category: EntityCategory = EntityCategory.DIAGNOSTIC
+
+
+RECORDER_METRICS = (
+    RecorderMetricDescription(
+        key="event_connection",
+        name="Event connection",
+        translation_key="event_connection",
+        device_class=SensorDeviceClass.ENUM,
+        options=[
+            "tcp_push",
+            "webhook_push",
+            "onvif_push",
+            "onvif_long_polling",
+            "fast_polling",
+        ],
+    ),
+    RecorderMetricDescription(
+        key="connected_clip_streams",
+        name="Connected clip streams",
+        translation_key="connected_clip_streams",
+        always_available=True,
+    ),
+    RecorderMetricDescription(
+        key="event_clip_errors_400",
+        name="Event clip errors 400",
+        translation_key="event_clip_errors_400",
+        always_available=True,
+    ),
+)
+
+
+class RecorderMetric(RecorderDiagnosticEntity, SensorEntity):
+    """Read transport, live buffer coverage and session error counters."""
+
+    @property
+    def native_value(self):
+        key = self.entity_description.key
+        if key == "event_connection":
+            return self._host.event_connection.lower().replace(" ", "_")
+        if key == "connected_clip_streams":
+            return sum(
+                self._host.clip_health(ch)[0] == "connected"
+                for ch in self._host.api.stream_channels
+            )
+        counts = getattr(self._host.api, "event_clip_errors_400", None)
+        return sum(counts.values()) if counts is not None else None
+
+    @property
+    def extra_state_attributes(self):
+        key = self.entity_description.key
+        if key == "connected_clip_streams":
+            channels = self._host.api.stream_channels
+            return {
+                "total": len(channels),
+                "enabled": sum(
+                    self._host.clip_settings.get(str(ch), False) for ch in channels
+                ),
+            }
+        if key == "event_clip_errors_400":
+            counts = getattr(self._host.api, "event_clip_errors_400", None)
+            return dict(counts) if counts is not None else None
+        return None

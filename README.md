@@ -19,6 +19,13 @@ This exact build skips ONVIF PullPoint after malformed HTTP responses.
 Other models and firmware keep their normal PullPoint behavior.
 See [event delivery and diagnostics](docs/events.md).
 
+### Recorder diagnostics
+
+On firmware 2.x NVRs, seven diagnostic entities on the recorder device
+show connectivity, event transport, Baichuan activity, PullPoint policy
+and activity, live buffer coverage and selected 400 errors. They refresh
+from local state every ten seconds. See [values and limitations](docs/events.md#recorder-entities).
+
 ## Recent motion clips
 
 Use each wired camera's **Clip RAM buffer** switch to choose between

@@ -14,7 +14,7 @@ permissions:
 env:
   # The patched reolink-aio, pinned to a commit so every build is reproducible.
   # Bump this by hand after rebasing https://github.com/materko/reolink_aio
-  REOLINK_AIO: "reolink-aio @ git+https://github.com/materko/reolink_aio@0ec3bb8e638807cc2dd381e2b63f791eaf1acc84"
+  REOLINK_AIO: "reolink-aio @ git+https://github.com/materko/reolink_aio@b4a01ae3aaeec04c9f75e510a580db416c4b75e3"
 
 jobs:
   build:

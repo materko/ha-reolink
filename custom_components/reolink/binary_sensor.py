@@ -24,6 +24,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .entity import (
+    RecorderDiagnosticEntity,
     ReolinkChannelCoordinatorEntity,
     ReolinkChannelEntityDescription,
     ReolinkEntityDescription,
@@ -360,6 +361,8 @@ async def async_setup_entry(
             for index in api.baichuan.io_inputs(channel)
         )
 
+    if api.is_nvr and api.firmware_v2:
+        entities.extend(RecorderFlag(reolink_data, d) for d in RECORDER_FLAGS)
     async_add_entities(entities)
 
 
@@ -477,3 +480,52 @@ class ReolinkIndexBinarySensorEntity(
     def is_on(self) -> bool | None:
         """State of the sensor."""
         return self.entity_description.value(self._host.api, self._channel, self._index)
+
+
+@dataclass(frozen=True, kw_only=True)
+class RecorderFlagDescription(BinarySensorEntityDescription, ReolinkEntityDescription):
+    """Local NVR status."""
+
+    entity_category: EntityCategory = EntityCategory.DIAGNOSTIC
+
+
+RECORDER_FLAGS = (
+    RecorderFlagDescription(
+        key="nvr_online",
+        name="NVR online",
+        translation_key="nvr_online",
+        device_class=BinarySensorDeviceClass.CONNECTIVITY,
+        always_available=True,
+    ),
+    RecorderFlagDescription(
+        key="baichuan_events", name="Baichuan events", translation_key="baichuan_events"
+    ),
+    RecorderFlagDescription(
+        key="pullpoint_active",
+        name="PullPoint active",
+        translation_key="pullpoint_active",
+    ),
+    RecorderFlagDescription(
+        key="pullpoint_excluded",
+        name="PullPoint excluded",
+        translation_key="pullpoint_excluded",
+        always_available=True,
+    ),
+)
+
+
+class RecorderFlag(RecorderDiagnosticEntity, BinarySensorEntity):
+    """Expose the actual event flags independently from the video streams."""
+
+    @property
+    def is_on(self):
+        key = self.entity_description.key
+        if key == "nvr_online":
+            return (
+                self.coordinator.last_update_success and self._host.api.session_active
+            )
+        if key == "baichuan_events":
+            return self._host.api.baichuan.events_active
+        if key == "pullpoint_excluded":
+            return self._host.pullpoint_excluded
+        return self._host.pullpoint_active

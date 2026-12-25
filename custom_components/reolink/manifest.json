@@ -36,7 +36,7 @@
   ],
   "quality_scale": "platinum",
   "requirements": [
-    "reolink-aio @ git+https://github.com/materko/reolink_aio@0ec3bb8e638807cc2dd381e2b63f791eaf1acc84"
+    "reolink-aio @ git+https://github.com/materko/reolink_aio@b4a01ae3aaeec04c9f75e510a580db416c4b75e3"
   ],
   "version": "2026.12.3.8"
 }
