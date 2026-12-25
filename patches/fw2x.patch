@@ -23,10 +23,10 @@ index 88e41e6675..8bce4ea516 100644
  async def async_remove_config_entry_device(
 diff --git a/homeassistant/components/reolink/clip.py b/homeassistant/components/reolink/clip.py
 new file mode 100644
-index 0000000000..d483bfa1da
+index 0000000000..c77bc37f64
 --- /dev/null
 +++ b/homeassistant/components/reolink/clip.py
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,349 @@
 +"""Time-based NVR 2.x clips, isolated from the integration's live connection."""
 +
 +import asyncio
@@ -71,7 +71,7 @@ index 0000000000..d483bfa1da
 +        return result
 +
 +    async def send(self, cmd_id, *args, **kwargs):
-+        if cmd_id in (143, 144) and not args:
++        if cmd_id in (2, 143, 144) and not args:
 +            kwargs.update(enc_type=self._clip_mode, retry=1)
 +        return await super().send(cmd_id, *args, **kwargs)
 +
@@ -259,6 +259,7 @@ index 0000000000..d483bfa1da
 +        self.parts = deque(maxlen=256)
 +        self.header = b""
 +        self.reconnecting = False
++        self.last_reason = None
 +
 +    def health(self, now):
 +        """Report completed media only, excluding stale fragments."""
@@ -347,8 +348,10 @@ index 0000000000..d483bfa1da
 +    async def save(self, start, duration, target):
 +        stamp = start.timestamp()
 +        parts = [p for p in self.parts if p[1] > stamp and p[0] < stamp + duration + 2]
-+        if not parts or parts[0][0] > stamp or parts[-1][1] < stamp + duration:
-+            raise ValueError("Outside live buffer")
++        if not parts or parts[0][0] > stamp:
++            raise ValueError("Missing pre-roll")
++        if parts[-1][1] < stamp + duration:
++            raise ValueError("Missing tail")
 +        await asyncio.to_thread(
 +            self._write, self.header, parts, start, duration, Path(target)
 +        )
@@ -598,7 +601,7 @@ index db68d511ef..07412c65f9 100644
              translation_domain=DOMAIN,
              translation_key="unknown_media_item",
 diff --git a/homeassistant/components/reolink/sensor.py b/homeassistant/components/reolink/sensor.py
-index e277d7b797..f70dabbaac 100644
+index e277d7b797..fc5b82f02d 100644
 --- a/homeassistant/components/reolink/sensor.py
 +++ b/homeassistant/components/reolink/sensor.py
 @@ -2,7 +2,7 @@
@@ -643,7 +646,7 @@ index e277d7b797..f70dabbaac 100644
      async_add_entities(entities)
  
  
-@@ -321,3 +329,82 @@ class ReolinkHddSensorEntity(ReolinkHostCoordinatorEntity, SensorEntity):
+@@ -321,3 +329,89 @@ class ReolinkHddSensorEntity(ReolinkHostCoordinatorEntity, SensorEntity):
      def available(self) -> bool:
          """Return True if entity is available."""
          return self._host.api.hdd_available(self._hdd_index) and super().available
@@ -711,6 +714,13 @@ index e277d7b797..f70dabbaac 100644
 +            return self._host.clip_health(self._channel)[1]
 +        return self._host.clip_results.get(self._channel, {}).get(key)
 +
++    @property
++    def extra_state_attributes(self):
++        if self.entity_description.key != "clip_connection":
++            return None
++        current = self._host.clip_buffers.get(self._channel)
++        return {"last_fallback": current[0].last_reason if current else None}
++
 +    async def async_added_to_hass(self):
 +        await super().async_added_to_hass()
 +        listeners = self._host.clip_listeners[self._channel]
@@ -727,7 +737,7 @@ index e277d7b797..f70dabbaac 100644
 +    def _refresh(self, now):
 +        self.async_write_ha_state()
 diff --git a/homeassistant/components/reolink/services.py b/homeassistant/components/reolink/services.py
-index f4d5e38a6f..0473603ac0 100644
+index f4d5e38a6f..5e2005d51e 100644
 --- a/homeassistant/components/reolink/services.py
 +++ b/homeassistant/components/reolink/services.py
 @@ -1,25 +1,50 @@
@@ -820,7 +830,7 @@ index f4d5e38a6f..0473603ac0 100644
  
  
  def _write_image(to_file: str, image: bytes) -> None:
-@@ -101,6 +145,263 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
+@@ -101,6 +145,280 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
          await chime.play(ChimeToneEnum[ringtone].value)
  
  
@@ -955,6 +965,7 @@ index f4d5e38a6f..0473603ac0 100644
 +    recent = direct and service_data[ReolinkServiceArgument.RECENT_EVENT]
 +    event_time = moment.timestamp() + service_data[ReolinkServiceArgument.PRE_ROLL]
 +
++    reason = None
 +    def saved(method):
 +        if direct:
 +            now = dt_util.utcnow()
@@ -964,13 +975,29 @@ index f4d5e38a6f..0473603ac0 100644
 +                "clip_delay": round(now.timestamp() - event_time, 2) if recent else None,
 +            }
 +            host.notify_clip(channel)
++            if recent:
++                hass.bus.async_fire("reolink_clip_saved", {
++                    "device_id": device.id,
++                    "filename": os.path.basename(video_path),
++                    "saved": int(now.timestamp()),
++                    "delay": host.clip_results[channel]["clip_delay"],
++                    "method": method,
++                    "fallback": reason,
++                })
 +
 +    if recent and stream_res == "sub" and channel in host.clip_buffers:
 +        buffer, _ = host.clip_buffers[channel]
 +        try:
 +            await buffer.save(moment, duration, video_path)
 +        except Exception as err:  # noqa: BLE001
-+            _LOGGER.debug("Live clip unavailable on %s (%s)", channel, type(err).__name__)
++            reason = str(err) if type(err) is ValueError and str(err) in {
++                "Missing pre-roll", "Missing tail", "Live stream clock discontinuity",
++                "Discontinuous video", "Incomplete clip", "Invalid MP4 duration",
++                "NVR time outside pre-roll", "Missing MP4 keyframe",
++            } else type(err).__name__
++            buffer.last_reason = reason
++            host.notify_clip(channel)
++            _LOGGER.debug("Live clip unavailable on %s (%s)", channel, reason)
 +        else:
 +            saved("rtsp_buffer")
 +            return {
@@ -1084,7 +1111,7 @@ index f4d5e38a6f..0473603ac0 100644
  @callback
  def async_setup_services(hass: HomeAssistant) -> None:
      """Set up Reolink services."""
-@@ -118,6 +419,54 @@ def async_setup_services(hass: HomeAssistant) -> None:
+@@ -118,6 +436,54 @@ def async_setup_services(hass: HomeAssistant) -> None:
              }
          ),
      )

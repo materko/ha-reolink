@@ -393,6 +393,13 @@ class ClipSensor(ReolinkChannelCoordinatorEntity, SensorEntity):
             return self._host.clip_health(self._channel)[1]
         return self._host.clip_results.get(self._channel, {}).get(key)
 
+    @property
+    def extra_state_attributes(self):
+        if self.entity_description.key != "clip_connection":
+            return None
+        current = self._host.clip_buffers.get(self._channel)
+        return {"last_fallback": current[0].last_reason if current else None}
+
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
         listeners = self._host.clip_listeners[self._channel]

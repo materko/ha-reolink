@@ -276,6 +276,7 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
     recent = direct and service_data[ReolinkServiceArgument.RECENT_EVENT]
     event_time = moment.timestamp() + service_data[ReolinkServiceArgument.PRE_ROLL]
 
+    reason = None
     def saved(method):
         if direct:
             now = dt_util.utcnow()
@@ -285,13 +286,29 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
                 "clip_delay": round(now.timestamp() - event_time, 2) if recent else None,
             }
             host.notify_clip(channel)
+            if recent:
+                hass.bus.async_fire("reolink_clip_saved", {
+                    "device_id": device.id,
+                    "filename": os.path.basename(video_path),
+                    "saved": int(now.timestamp()),
+                    "delay": host.clip_results[channel]["clip_delay"],
+                    "method": method,
+                    "fallback": reason,
+                })
 
     if recent and stream_res == "sub" and channel in host.clip_buffers:
         buffer, _ = host.clip_buffers[channel]
         try:
             await buffer.save(moment, duration, video_path)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("Live clip unavailable on %s (%s)", channel, type(err).__name__)
+            reason = str(err) if type(err) is ValueError and str(err) in {
+                "Missing pre-roll", "Missing tail", "Live stream clock discontinuity",
+                "Discontinuous video", "Incomplete clip", "Invalid MP4 duration",
+                "NVR time outside pre-roll", "Missing MP4 keyframe",
+            } else type(err).__name__
+            buffer.last_reason = reason
+            host.notify_clip(channel)
+            _LOGGER.debug("Live clip unavailable on %s (%s)", channel, reason)
         else:
             saved("rtsp_buffer")
             return {

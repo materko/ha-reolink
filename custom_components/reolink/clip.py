@@ -42,7 +42,7 @@ class ClipConnection(Baichuan):
         return result
 
     async def send(self, cmd_id, *args, **kwargs):
-        if cmd_id in (143, 144) and not args:
+        if cmd_id in (2, 143, 144) and not args:
             kwargs.update(enc_type=self._clip_mode, retry=1)
         return await super().send(cmd_id, *args, **kwargs)
 
@@ -230,6 +230,7 @@ class RecentStream:
         self.parts = deque(maxlen=256)
         self.header = b""
         self.reconnecting = False
+        self.last_reason = None
 
     def health(self, now):
         """Report completed media only, excluding stale fragments."""
@@ -318,8 +319,10 @@ class RecentStream:
     async def save(self, start, duration, target):
         stamp = start.timestamp()
         parts = [p for p in self.parts if p[1] > stamp and p[0] < stamp + duration + 2]
-        if not parts or parts[0][0] > stamp or parts[-1][1] < stamp + duration:
-            raise ValueError("Outside live buffer")
+        if not parts or parts[0][0] > stamp:
+            raise ValueError("Missing pre-roll")
+        if parts[-1][1] < stamp + duration:
+            raise ValueError("Missing tail")
         await asyncio.to_thread(
             self._write, self.header, parts, start, duration, Path(target)
         )
