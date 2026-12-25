@@ -26,8 +26,9 @@ The response's duration field is the requested duration.
 
 The recorder needs time to write the footage. The downloader asks for an
 extra four seconds on each side so it can locate a keyframe and trim the
-result. For this example the requested data extends to 34 seconds after the
-event. Allow additional time for storage, transfer and concurrent requests.
+result. In this example Baichuan requests 46 seconds from 10:29:48 to
+10:30:34. The saved clip targets 38 seconds from 10:29:52 to 10:30:30.
+Allow additional time for storage, transfer and concurrent requests.
 By default, the service looks up the recording in the recorder's index.
 An open recording may be absent from that index for several minutes.
 
@@ -44,8 +45,12 @@ subtracts the age of the event and the pre-roll, and requests that interval
 via Baichuan before consulting the index. It does not change either clock.
 The returned `start` is in recorder time. On direct success,
 `recording_start` is null because the file was never looked up.
-The indexed RTMP fallback can still fail while the file is open.
-Retry if no file was returned. If the recorder clock was changed since
+Availability varies by channel even on the same recorder. A channel can
+return error 400 for a recent interval while another already serves it.
+The indexed RTMP fallback can also fail while the file is open.
+If no file was returned, retry after 8 seconds, then after 30 seconds,
+then every two minutes with a finite retry limit. A 40–60 second delivery
+time is a target. If the recorder clock was changed since
 the event, the current clock offset may no longer be valid.
 
 Leave this option off for historical timestamps read from the NVR.
