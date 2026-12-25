@@ -398,8 +398,22 @@ index 0000000000..230f0b8f4b
 +                        keys.append(last)
 +                epoch = live_epoch(parts, keys, last)
 +            _cut(raw, target, start, duration, epoch)
+diff --git a/homeassistant/components/reolink/diagnostics.py b/homeassistant/components/reolink/diagnostics.py
+index 84d7bb59a4..c13eee7115 100644
+--- a/homeassistant/components/reolink/diagnostics.py
++++ b/homeassistant/components/reolink/diagnostics.py
+@@ -48,6 +48,9 @@ async def async_get_config_entry_diagnostics(
+         "RTSP enabled": api.rtsp_enabled,
+         "ONVIF enabled": api.onvif_enabled,
+         "event connection": host.event_connection,
++        "Baichuan events active": api.baichuan.events_active,
++        "PullPoint excluded for firmware": host.pullpoint_excluded,
++        "PullPoint active": host.pullpoint_active,
+         "stream protocol": api.protocol,
+         "is NVR": api.is_nvr,
+         "is Hub": api.is_hub,
 diff --git a/homeassistant/components/reolink/host.py b/homeassistant/components/reolink/host.py
-index 3999dd32ff..245a1ea0b0 100644
+index 3999dd32ff..ceb257be3d 100644
 --- a/homeassistant/components/reolink/host.py
 +++ b/homeassistant/components/reolink/host.py
 @@ -34,6 +34,7 @@ from homeassistant.helpers.network import NoURLAvailableError
@@ -410,7 +424,24 @@ index 3999dd32ff..245a1ea0b0 100644
  from .const import (
      BATTERY_ALL_WAKE_UPDATE_INTERVAL,
      BATTERY_PASSIVE_WAKE_UPDATE_INTERVAL,
-@@ -123,6 +124,13 @@ class ReolinkHost:
+@@ -69,6 +70,16 @@ BC = "BC"
+ _LOGGER = logging.getLogger(__name__)
+ 
+ 
++def _exclude_pullpoint(api: Host) -> bool:
++    """Only override the exact recorder build with malformed PullMessages."""
++    return (
++        api.is_nvr
++        and api.model == "RLN8-410-E"
++        and api.hardware_version == "H3MB16"
++        and api.sw_version == "v2.0.0.269_20042901"
++    )
++
++
+ class ReolinkHost:
+     """The implementation of the Reolink Host class."""
+ 
+@@ -123,6 +134,13 @@ class ReolinkHost:
  
          self.hls_playback: ReolinkHlsPlayback | None = None
          self._hls_playback_lock = asyncio.Lock()
@@ -424,7 +455,68 @@ index 3999dd32ff..245a1ea0b0 100644
          self.starting: bool = True
          self.privacy_mode: bool | None = None
          self.credential_errors: int = 0
-@@ -638,8 +646,70 @@ class ReolinkHost:
+@@ -132,6 +150,8 @@ class ReolinkHost:
+         self._webhook_url: dict[str, str] = {}
+         self._onvif_push_supported: bool = True
+         self._onvif_long_poll_supported: bool = True
++        self._skip_pullpoint = False
++        self._poll_stopped = False
+         self._webhook_reachable: bool = False
+         self._long_poll_received: bool = False
+         self._long_poll_error: bool = False
+@@ -277,7 +297,10 @@ class ReolinkHost:
+ 
+         onvif_supported = self._api.supported(None, "ONVIF")
+         self._onvif_push_supported = onvif_supported
+-        self._onvif_long_poll_supported = onvif_supported
++        # This build returned binary frames instead of a PullMessages HTTP
++        # response. Keep ONVIF push independent of PullPoint support.
++        self._skip_pullpoint = _exclude_pullpoint(self._api)
++        self._onvif_long_poll_supported = onvif_supported and not self._skip_pullpoint
+ 
+         enable_rtsp = None
+         enable_onvif = None
+@@ -351,6 +374,9 @@ class ReolinkHost:
+                 self._hass, FIRST_TCP_PUSH_TIMEOUT, self._async_check_tcp_push
+             )
+ 
++        if self._skip_pullpoint and self._cancel_poll is None:
++            self._schedule_motion_check()
++
+         ch_list: list[int | None] = [None]
+         if self._api.is_nvr:
+             ch_list.extend(self._api.channels)
+@@ -436,7 +462,7 @@ class ReolinkHost:
+                     self._async_check_onvif_long_poll,
+                 )
+ 
+-        if not self._onvif_long_poll_supported:
++        if not self._onvif_long_poll_supported and not self._skip_pullpoint:
+             _LOGGER.debug(
+                 "Camera model %s does not support ONVIF push and long polling, using fast polling instead",
+                 self._api.model,
+@@ -447,6 +473,11 @@ class ReolinkHost:
+ 
+     async def _async_check_onvif(self, *_: Any) -> None:
+         """Check the ONVIF subscription."""
++        if self._skip_pullpoint:
++            self._cancel_onvif_check = None
++            if self._api.baichuan.events_active or self._webhook_reachable:
++                self._async_delete_webhook_issues()
++            return
+         if self._webhook_reachable:
+             self._async_delete_webhook_issues()
+             self._cancel_onvif_check = None
+@@ -595,6 +626,8 @@ class ReolinkHost:
+ 
+     async def _async_start_long_polling(self, initial: bool = False) -> None:
+         """Start ONVIF long polling task."""
++        if self._skip_pullpoint:
++            return
+         if self._long_poll_task is None:
+             try:
+                 await self._api.subscribe(sub_type=SubType.long_poll)
+@@ -638,8 +671,71 @@ class ReolinkHost:
                  err,
              )
  
@@ -486,6 +578,7 @@ index 3999dd32ff..245a1ea0b0 100644
 +
      async def stop(self, *_: Any) -> None:
          """Disconnect the API."""
++        self._poll_stopped = True
 +        tasks = [task for _, task in self.clip_buffers.values()]
 +        self.clip_buffers.clear()
 +        for task in tasks:
@@ -495,6 +588,76 @@ index 3999dd32ff..245a1ea0b0 100644
          if self._cancel_poll is not None:
              self._cancel_poll()
              self._cancel_poll = None
+@@ -823,6 +919,8 @@ class ReolinkHost:
+ 
+     def unregister_webhook(self, id: str) -> None:
+         """Unregister the webhook for motion events."""
++        if id == ONVIF and self._skip_pullpoint:
++            self._webhook_reachable = False
+         webhook_id = self._webhook_ids.pop(id, None)
+         self._webhook_url.pop(id, None)
+         if webhook_id is None:
+@@ -869,8 +967,20 @@ class ReolinkHost:
+             # Cooldown to prevent CPU over usage on camera freezes
+             await asyncio.sleep(LONG_POLL_COOLDOWN)
+ 
++    @callback
++    def _schedule_motion_check(self) -> None:
++        """Keep exactly one local check scheduled, even across push recovery."""
++        if not self._poll_stopped and not self._hass.is_stopping:
++            self._cancel_poll = async_call_later(
++                self._hass, POLL_INTERVAL_NO_PUSH, self._poll_job
++            )
++
+     async def _async_poll_all_motion(self, *_: Any) -> None:
+-        """Poll motion and AI states until the first ONVIF push is received."""
++        """Fetch motion and AI states only while push is unavailable."""
++        if self._poll_stopped:
++            return
++        if self._skip_pullpoint and not self._api.subscribed(SubType.push):
++            self._webhook_reachable = False
+         if (
+             self._api.baichuan.events_active
+             or self._webhook_reachable
+@@ -878,6 +988,8 @@ class ReolinkHost:
+         ):
+             # TCP push, ONVIF push or long polling is working, stop fast polling
+             self._cancel_poll = None
++            if self._skip_pullpoint:
++                self._schedule_motion_check()
+             return
+ 
+         try:
+@@ -896,11 +1008,7 @@ class ReolinkHost:
+             if self._api.session_active and not self._api.baichuan.privacy_mode():
+                 self._fast_poll_error = False
+         finally:
+-            # schedule next poll
+-            if not self._hass.is_stopping:
+-                self._cancel_poll = async_call_later(
+-                    self._hass, POLL_INTERVAL_NO_PUSH, self._poll_job
+-                )
++            self._schedule_motion_check()
+ 
+         self._signal_write_ha_state()
+ 
+@@ -990,6 +1098,16 @@ class ReolinkHost:
+         for channel in channels:
+             async_dispatcher_send(self._hass, f"{self.unique_id}_{channel}", {})
+ 
++    @property
++    def pullpoint_excluded(self) -> bool:
++        """Return whether this recorder is excluded from long polling."""
++        return self._skip_pullpoint
++
++    @property
++    def pullpoint_active(self) -> bool:
++        """Return whether a PullPoint task is actually running."""
++        return self._long_poll_task is not None and not self._long_poll_task.done()
++
+     @property
+     def event_connection(self) -> str:
+         """Type of connection to receive events."""
 diff --git a/homeassistant/components/reolink/media_source.py b/homeassistant/components/reolink/media_source.py
 index db68d511ef..07412c65f9 100644
 --- a/homeassistant/components/reolink/media_source.py

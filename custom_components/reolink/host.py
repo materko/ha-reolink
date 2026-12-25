@@ -70,6 +70,16 @@ BC = "BC"
 _LOGGER = logging.getLogger(__name__)
 
 
+def _exclude_pullpoint(api: Host) -> bool:
+    """Only override the exact recorder build with malformed PullMessages."""
+    return (
+        api.is_nvr
+        and api.model == "RLN8-410-E"
+        and api.hardware_version == "H3MB16"
+        and api.sw_version == "v2.0.0.269_20042901"
+    )
+
+
 class ReolinkHost:
     """The implementation of the Reolink Host class."""
 
@@ -140,6 +150,8 @@ class ReolinkHost:
         self._webhook_url: dict[str, str] = {}
         self._onvif_push_supported: bool = True
         self._onvif_long_poll_supported: bool = True
+        self._skip_pullpoint = False
+        self._poll_stopped = False
         self._webhook_reachable: bool = False
         self._long_poll_received: bool = False
         self._long_poll_error: bool = False
@@ -285,7 +297,10 @@ class ReolinkHost:
 
         onvif_supported = self._api.supported(None, "ONVIF")
         self._onvif_push_supported = onvif_supported
-        self._onvif_long_poll_supported = onvif_supported
+        # This build returned binary frames instead of a PullMessages HTTP
+        # response. Keep ONVIF push independent of PullPoint support.
+        self._skip_pullpoint = _exclude_pullpoint(self._api)
+        self._onvif_long_poll_supported = onvif_supported and not self._skip_pullpoint
 
         enable_rtsp = None
         enable_onvif = None
@@ -358,6 +373,9 @@ class ReolinkHost:
             self._cancel_tcp_push_check = async_call_later(
                 self._hass, FIRST_TCP_PUSH_TIMEOUT, self._async_check_tcp_push
             )
+
+        if self._skip_pullpoint and self._cancel_poll is None:
+            self._schedule_motion_check()
 
         ch_list: list[int | None] = [None]
         if self._api.is_nvr:
@@ -444,7 +462,7 @@ class ReolinkHost:
                     self._async_check_onvif_long_poll,
                 )
 
-        if not self._onvif_long_poll_supported:
+        if not self._onvif_long_poll_supported and not self._skip_pullpoint:
             _LOGGER.debug(
                 "Camera model %s does not support ONVIF push and long polling, using fast polling instead",
                 self._api.model,
@@ -455,6 +473,11 @@ class ReolinkHost:
 
     async def _async_check_onvif(self, *_: Any) -> None:
         """Check the ONVIF subscription."""
+        if self._skip_pullpoint:
+            self._cancel_onvif_check = None
+            if self._api.baichuan.events_active or self._webhook_reachable:
+                self._async_delete_webhook_issues()
+            return
         if self._webhook_reachable:
             self._async_delete_webhook_issues()
             self._cancel_onvif_check = None
@@ -603,6 +626,8 @@ class ReolinkHost:
 
     async def _async_start_long_polling(self, initial: bool = False) -> None:
         """Start ONVIF long polling task."""
+        if self._skip_pullpoint:
+            return
         if self._long_poll_task is None:
             try:
                 await self._api.subscribe(sub_type=SubType.long_poll)
@@ -704,6 +729,7 @@ class ReolinkHost:
 
     async def stop(self, *_: Any) -> None:
         """Disconnect the API."""
+        self._poll_stopped = True
         tasks = [task for _, task in self.clip_buffers.values()]
         self.clip_buffers.clear()
         for task in tasks:
@@ -893,6 +919,8 @@ class ReolinkHost:
 
     def unregister_webhook(self, id: str) -> None:
         """Unregister the webhook for motion events."""
+        if id == ONVIF and self._skip_pullpoint:
+            self._webhook_reachable = False
         webhook_id = self._webhook_ids.pop(id, None)
         self._webhook_url.pop(id, None)
         if webhook_id is None:
@@ -939,8 +967,20 @@ class ReolinkHost:
             # Cooldown to prevent CPU over usage on camera freezes
             await asyncio.sleep(LONG_POLL_COOLDOWN)
 
+    @callback
+    def _schedule_motion_check(self) -> None:
+        """Keep exactly one local check scheduled, even across push recovery."""
+        if not self._poll_stopped and not self._hass.is_stopping:
+            self._cancel_poll = async_call_later(
+                self._hass, POLL_INTERVAL_NO_PUSH, self._poll_job
+            )
+
     async def _async_poll_all_motion(self, *_: Any) -> None:
-        """Poll motion and AI states until the first ONVIF push is received."""
+        """Fetch motion and AI states only while push is unavailable."""
+        if self._poll_stopped:
+            return
+        if self._skip_pullpoint and not self._api.subscribed(SubType.push):
+            self._webhook_reachable = False
         if (
             self._api.baichuan.events_active
             or self._webhook_reachable
@@ -948,6 +988,8 @@ class ReolinkHost:
         ):
             # TCP push, ONVIF push or long polling is working, stop fast polling
             self._cancel_poll = None
+            if self._skip_pullpoint:
+                self._schedule_motion_check()
             return
 
         try:
@@ -966,11 +1008,7 @@ class ReolinkHost:
             if self._api.session_active and not self._api.baichuan.privacy_mode():
                 self._fast_poll_error = False
         finally:
-            # schedule next poll
-            if not self._hass.is_stopping:
-                self._cancel_poll = async_call_later(
-                    self._hass, POLL_INTERVAL_NO_PUSH, self._poll_job
-                )
+            self._schedule_motion_check()
 
         self._signal_write_ha_state()
 
@@ -1059,6 +1097,16 @@ class ReolinkHost:
 
         for channel in channels:
             async_dispatcher_send(self._hass, f"{self.unique_id}_{channel}", {})
+
+    @property
+    def pullpoint_excluded(self) -> bool:
+        """Return whether this recorder is excluded from long polling."""
+        return self._skip_pullpoint
+
+    @property
+    def pullpoint_active(self) -> bool:
+        """Return whether a PullPoint task is actually running."""
+        return self._long_poll_task is not None and not self._long_poll_task.done()
 
     @property
     def event_connection(self) -> str:

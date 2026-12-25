@@ -11,6 +11,14 @@ prefers a custom integration over the one shipped with it.
 
 Verified on an **RLN8-410-E** (hardware H3MB16, firmware `v2.0.0.269_20042901`).
 
+## Motion event delivery
+
+The RLN8-410-E with H3MB16 and firmware `v2.0.0.269_20042901` uses Baichuan
+TCP push with ONVIF push and a five-second motion check as fallbacks.
+This exact build skips ONVIF PullPoint after malformed HTTP responses.
+Other models and firmware keep their normal PullPoint behavior.
+See [event delivery and diagnostics](docs/events.md).
+
 ## Recent motion clips
 
 Use each wired camera's **Clip RAM buffer** switch to choose between
