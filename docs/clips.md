@@ -83,8 +83,19 @@ so a camera that supplies HEVC requires a compatible player.
 
 ## Live substream buffer
 
-On firmware 2.x, run this action for each wired camera at HA startup and
-again after reloading the integration. Repeated starts are idempotent.
+Open the Reolink camera device in Home Assistant and look under
+Configuration for **Clip RAM buffer**. On a firmware 2.x NVR each channel
+has its own switch. Off (the default) stops that channel's live reader,
+discards its fragments and uses recorder downloads. Existing MP4s remain.
+Keep motion triggers, recent_event and retries enabled in either mode.
+The first attempt can still run after 42 seconds in NVR-only mode.
+A file may take several minutes to become available.
+
+The switch and the following action change the same persistent setting.
+Home Assistant restores it on restart and integration reload. Disable any
+older startup or periodic action that forces enabled to true, otherwise
+that action will undo a manual choice. The setting follows the NVR channel
+if you replace a camera. Removing the integration entry clears it.
 
 ```yaml
 action: reolink.clip_buffer
@@ -110,3 +121,21 @@ remains available. On the tested RLN8-410-E, command 143 sometimes rejects
 recent intervals with code 400 and can return 2560 x 1920 even when
 supportSub=1 and streamType=subStream are sent. Recorder fallback can
 therefore be larger or later. Main and historical requests bypass RAM.
+
+### Camera diagnostics
+
+| Sensor | Value |
+| --- | --- |
+| Clip connection | nvr_only, starting, connected, reconnecting or stalled |
+| Clip buffered seconds | Duration of complete fragments available in RAM, zero for stale or stopped streams |
+| Last clip saved | Time Home Assistant finished the last successful download |
+| Last clip method | rtsp_buffer, baichuan or rtmp |
+| Last clip delay | Seconds from the original HA event timestamp until save, including retries, for recent events |
+
+Connection and coverage refresh every ten seconds. A gap over twelve
+seconds since the last completed fragment reports stalled. The switch
+indicates the requested mode even while the stream reconnects.
+The last three values start unknown after an integration reload or HA
+restart. Manual downloads count too. Historical requests clear the delay
+because their clock can differ. These diagnostics describe the download
+before any separate duration check or notification.

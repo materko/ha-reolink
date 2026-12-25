@@ -74,3 +74,20 @@ class LiveBufferTest(unittest.IsolatedAsyncioTestCase):
         selected = buffer._write.call_args.args[1]
         self.assertEqual(selected[0][0], 98)
         self.assertEqual(selected[-1][1], 142)
+
+    def test_fragment_health(self):
+        buffer = module["RecentStream"]()
+        self.assertEqual(buffer.health(100), ("starting", 0))
+        buffer.parts.extend([(91, 95, b"a"), (95, 99.8, b"b")])
+        self.assertEqual(buffer.health(102), ("connected", 8))
+        self.assertEqual(buffer.health(112), ("stalled", 0))
+        self.assertEqual(buffer.health(90), ("stalled", 0))
+        buffer.parts.clear()
+        buffer.reconnecting = True
+        self.assertEqual(buffer.health(113), ("reconnecting", 0))
+
+    def test_independent_channels(self):
+        left, right = module["RecentStream"](), module["RecentStream"]()
+        left.parts.append((50, 54, b"a"))
+        self.assertEqual(left.health(55), ("connected", 4))
+        self.assertEqual(right.health(55), ("starting", 0))

@@ -36,7 +36,7 @@ from homeassistant.helpers.os_error import os_write_error
 from homeassistant.helpers.template import Template
 from homeassistant.util import dt as dt_util, slugify
 
-from .clip import RecentStream, download, recorder_start
+from .clip import download, recorder_start
 from .const import DOMAIN, SUPPORT_PTZ_SPEED
 from .host import ReolinkHost
 from .util import (
@@ -231,30 +231,10 @@ async def _async_vod_link(service_call: ServiceCall) -> ServiceResponse:
 @raise_translated_error
 async def _async_clip_buffer(call: ServiceCall) -> None:
     """Start or stop a rolling substream for a camera on a 2.x recorder."""
-    from homeassistant.components.ffmpeg import get_ffmpeg_manager  # noqa: PLC0415
-
     _, _, host, channel, _ = _clip_request(call)
     if not host.api.is_nvr or not host.api.firmware_v2:
         raise ServiceValidationError("Clip buffering requires a firmware 2.x NVR")
-    async with host.clip_lock:
-        current = host.clip_buffers.get(channel)
-        if not call.data["enabled"]:
-            if current:
-                _, task = host.clip_buffers.pop(channel)
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            return
-        if current and not current[1].done():
-            return
-        url = await host.api.get_rtsp_stream_source(channel, "sub", check=False)
-        if not url:
-            raise ServiceValidationError("No RTSP substream available")
-        buffer = RecentStream()
-        task = call.hass.async_create_background_task(
-            buffer.run(get_ffmpeg_manager(call.hass).binary, url),
-            f"Reolink substream {channel}",
-        )
-        host.clip_buffers[channel] = (buffer, task)
+    await host.set_clip_buffer(channel, call.data["enabled"])
 
 
 @raise_translated_error
@@ -294,6 +274,18 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
 
     direct = host.api.is_nvr and host.api.firmware_v2
     recent = direct and service_data[ReolinkServiceArgument.RECENT_EVENT]
+    event_time = moment.timestamp() + service_data[ReolinkServiceArgument.PRE_ROLL]
+
+    def saved(method):
+        if direct:
+            now = dt_util.utcnow()
+            host.clip_results[channel] = {
+                "clip_saved": now,
+                "clip_method": method,
+                "clip_delay": round(now.timestamp() - event_time, 2) if recent else None,
+            }
+            host.notify_clip(channel)
+
     if recent and stream_res == "sub" and channel in host.clip_buffers:
         buffer, _ = host.clip_buffers[channel]
         try:
@@ -301,6 +293,7 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Live clip unavailable on %s (%s)", channel, type(err).__name__)
         else:
+            saved("rtsp_buffer")
             return {
                 "filename": video_path,
                 "start": moment.isoformat(timespec="seconds"),
@@ -336,6 +329,7 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
                     channel, type(err).__name__,
                 )
             else:
+                saved("baichuan")
                 return {
                     "filename": video_path,
                     "start": moment.isoformat(timespec="seconds"),
@@ -398,7 +392,9 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
             translation_placeholders={"device_name": str(device.name)},
         )
 
+    saved("rtmp")
     return {
+        **({"method": "rtmp"} if direct else {}),
         "filename": video_path,
         "start": moment.isoformat(timespec="seconds"),
         "duration": duration,

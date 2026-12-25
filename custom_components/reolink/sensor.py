@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import override
 
@@ -22,7 +22,8 @@ from homeassistant.const import (
     EntityCategory,
     UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
 
@@ -222,7 +223,7 @@ async def async_setup_entry(
     reolink_data: ReolinkData = config_entry.runtime_data
 
     entities: list[
-        ReolinkSensorEntity | ReolinkHostSensorEntity | ReolinkHddSensorEntity
+        ReolinkSensorEntity | ReolinkHostSensorEntity | ReolinkHddSensorEntity | ClipSensor
     ] = [
         ReolinkSensorEntity(reolink_data, channel, entity_description)
         for entity_description in SENSORS
@@ -240,6 +241,13 @@ async def async_setup_entry(
         for hdd_index in reolink_data.host.api.hdd_list
         if entity_description.supported(reolink_data.host.api, hdd_index)
     )
+    host = reolink_data.host
+    if host.api.is_nvr and host.api.firmware_v2:
+        entities.extend(
+            ClipSensor(reolink_data, channel, description)
+            for channel in host.api.stream_channels
+            for description in CLIP_SENSORS
+        )
     async_add_entities(entities)
 
 
@@ -321,3 +329,82 @@ class ReolinkHddSensorEntity(ReolinkHostCoordinatorEntity, SensorEntity):
     def available(self) -> bool:
         """Return True if entity is available."""
         return self._host.api.hdd_available(self._hdd_index) and super().available
+
+
+@dataclass(frozen=True, kw_only=True)
+class ClipDescription(SensorEntityDescription, ReolinkChannelEntityDescription):
+    """Diagnostic data local to Home Assistant."""
+
+    entity_category: EntityCategory = EntityCategory.DIAGNOSTIC
+    always_available: bool = True
+
+
+CLIP_SENSORS = (
+    ClipDescription(
+        key="clip_connection",
+        name="Clip connection",
+        translation_key="clip_connection",
+        device_class=SensorDeviceClass.ENUM,
+        options=["nvr_only", "starting", "connected", "reconnecting", "stalled"],
+    ),
+    ClipDescription(
+        key="clip_seconds",
+        name="Clip buffered seconds",
+        translation_key="clip_seconds",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement="s",
+    ),
+    ClipDescription(
+        key="clip_saved",
+        name="Last clip saved",
+        translation_key="clip_saved",
+        device_class=SensorDeviceClass.TIMESTAMP,
+    ),
+    ClipDescription(
+        key="clip_method",
+        name="Last clip method",
+        translation_key="clip_method",
+        device_class=SensorDeviceClass.ENUM,
+        options=["rtsp_buffer", "baichuan", "rtmp"],
+    ),
+    ClipDescription(
+        key="clip_delay",
+        name="Last clip delay",
+        translation_key="clip_delay",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement="s",
+    ),
+)
+
+
+class ClipSensor(ReolinkChannelCoordinatorEntity, SensorEntity):
+    """Report the actual stream health and the latest successful download."""
+
+    def __init__(self, data, channel, description):
+        self.entity_description = description
+        super().__init__(data, channel)
+
+    @property
+    def native_value(self):
+        key = self.entity_description.key
+        if key == "clip_connection":
+            return self._host.clip_health(self._channel)[0]
+        if key == "clip_seconds":
+            return self._host.clip_health(self._channel)[1]
+        return self._host.clip_results.get(self._channel, {}).get(key)
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        listeners = self._host.clip_listeners[self._channel]
+        listeners.add(self.async_write_ha_state)
+        self.async_on_remove(lambda: listeners.discard(self.async_write_ha_state))
+        if self.entity_description.key in ("clip_connection", "clip_seconds"):
+            self.async_on_remove(
+                async_track_time_interval(
+                    self.hass, self._refresh, timedelta(seconds=10)
+                )
+            )
+
+    @callback
+    def _refresh(self, now):
+        self.async_write_ha_state()

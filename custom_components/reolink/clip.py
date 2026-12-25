@@ -229,6 +229,15 @@ class RecentStream:
     def __init__(self):
         self.parts = deque(maxlen=256)
         self.header = b""
+        self.reconnecting = False
+
+    def health(self, now):
+        """Report completed media only, excluding stale fragments."""
+        if not self.parts:
+            return ("reconnecting" if self.reconnecting else "starting", 0)
+        if not 0 <= now - self.parts[-1][1] <= 12:
+            return ("stalled", 0)
+        return ("connected", int(self.parts[-1][1] - self.parts[0][0]))
 
     async def run(self, binary, url):
         while True:
@@ -237,6 +246,7 @@ class RecentStream:
             except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
                 pass
             finally:
+                self.reconnecting = True
                 self.parts.clear()
                 self.header = b""
             await asyncio.sleep(5)

@@ -34,6 +34,7 @@ from homeassistant.helpers.network import NoURLAvailableError
 from homeassistant.helpers.storage import Store
 from homeassistant.util.ssl import SSLCipherList
 
+from .clip import RecentStream
 from .const import (
     BATTERY_ALL_WAKE_UPDATE_INTERVAL,
     BATTERY_PASSIVE_WAKE_UPDATE_INTERVAL,
@@ -125,6 +126,11 @@ class ReolinkHost:
         self._hls_playback_lock = asyncio.Lock()
         self.clip_lock = asyncio.Lock()
         self.clip_buffers = {}
+        self.clip_settings = {}
+        self.clip_results = {}
+        self.clip_settings_lock = asyncio.Lock()
+        self.clip_listeners = defaultdict(set)
+        self.clip_store = None
         self.starting: bool = True
         self.privacy_mode: bool | None = None
         self.credential_errors: int = 0
@@ -639,6 +645,62 @@ class ReolinkHost:
                 self._api.port,
                 err,
             )
+
+    async def setup_clip_settings(self, entry_id):
+        """Restore preferences, never video or the old RTSP connection."""
+        self.clip_store = Store(self._hass, 1, f"reolink.clips.{entry_id}")
+        self.clip_settings = await self.clip_store.async_load() or {}
+        for channel in self.api.stream_channels:
+            if self.clip_settings.get(str(channel), False):
+                try:
+                    await self.set_clip_buffer(channel, True)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning(
+                        "Buffer startup failed on %s (%s)", channel, type(err).__name__
+                    )
+
+    def notify_clip(self, channel):
+        """Publish the new mode or result to this camera only."""
+        for update in tuple(self.clip_listeners[channel]):
+            update()
+
+    async def set_clip_buffer(self, channel, enabled):
+        """Serialize service and switch changes and keep them across reloads."""
+        from homeassistant.components.ffmpeg import get_ffmpeg_manager  # noqa: PLC0415
+        from homeassistant.exceptions import HomeAssistantError  # noqa: PLC0415
+
+        async with self.clip_settings_lock:
+            current = self.clip_buffers.get(channel)
+            start = enabled and (not current or current[1].done())
+            if start:
+                url = await self.api.get_rtsp_stream_source(channel, "sub", check=False)
+                if not url:
+                    raise HomeAssistantError("No RTSP substream available")
+                binary = get_ffmpeg_manager(self._hass).binary
+            if self.clip_settings.get(str(channel), False) != enabled:
+                settings = {**self.clip_settings, str(channel): enabled}
+                await self.clip_store.async_save(settings)
+                self.clip_settings = settings
+            if start:
+                buffer = RecentStream()
+                task = self._hass.async_create_background_task(
+                    buffer.run(binary, url), f"Reolink substream {channel}"
+                )
+                self.clip_buffers[channel] = (buffer, task)
+            elif not enabled and current:
+                _, task = self.clip_buffers.pop(channel)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            self.notify_clip(channel)
+
+    def clip_health(self, channel):
+        """Distinguish a stopped stream from one that has lost its source."""
+        current = self.clip_buffers.get(channel)
+        if not self.clip_settings.get(str(channel), False):
+            return ("nvr_only", 0)
+        if not current or current[1].done():
+            return ("stalled", 0)
+        return current[0].health(time_now())
 
     async def stop(self, *_: Any) -> None:
         """Disconnect the API."""

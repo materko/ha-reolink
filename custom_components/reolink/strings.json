@@ -770,6 +770,23 @@
       }
     },
     "sensor": {
+      "clip_connection": {
+        "name": "Clip connection",
+        "state": {
+          "nvr_only": "NVR only",
+          "starting": "Starting",
+          "connected": "Connected",
+          "reconnecting": "Reconnecting",
+          "stalled": "Stalled"
+        }
+      },
+      "clip_seconds": {"name": "Clip buffered seconds"},
+      "clip_saved": {"name": "Last clip saved"},
+      "clip_method": {
+        "name": "Last clip method",
+        "state": {"rtsp_buffer": "RTSP buffer", "baichuan": "Baichuan", "rtmp": "RTMP"}
+      },
+      "clip_delay": {"name": "Last clip delay"},
       "animal_type": {
         "name": "Animal type",
         "state": {
@@ -845,6 +862,7 @@
       }
     },
     "switch": {
+      "clip_buffer": {"name": "Clip RAM buffer"},
       "auto_focus": {
         "name": "Auto focus"
       },

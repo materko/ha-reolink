@@ -307,6 +307,8 @@ async def async_setup_entry(
             via_device_id=host_device.id,
         )
 
+    if host.api.is_nvr and host.api.firmware_v2:
+        await host.setup_clip_settings(config_entry.entry_id)
     await hass.config_entries.async_forward_entry_setups(config_entry, PLATFORMS)
 
 
@@ -385,6 +387,9 @@ async def async_remove_entry(
     """Handle removal of an entry."""
     store = get_store(hass, config_entry.entry_id)
     await store.async_remove()
+    from homeassistant.helpers.storage import Store  # noqa: PLC0415
+
+    await Store(hass, 1, f"reolink.clips.{config_entry.entry_id}").async_remove()
 
 
 async def async_remove_config_entry_device(

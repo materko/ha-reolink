@@ -396,6 +396,11 @@ async def async_setup_entry(
         for rule_id in reolink_data.host.api.baichuan.rule_ids(channel)
     )
 
+    host = reolink_data.host
+    if host.api.is_nvr and host.api.firmware_v2:
+        entities.extend(
+            ClipSwitch(reolink_data, channel) for channel in host.api.stream_channels
+        )
     async_add_entities(entities)
 
 
@@ -591,3 +596,36 @@ class ReolinkIndexSwitchEntity(ReolinkChannelCoordinatorEntity, SwitchEntity):
             self._host.api, self._channel, self._index, False
         )
         self.async_write_ha_state()
+
+
+@dataclass(frozen=True, kw_only=True)
+class ClipSwitchDescription(SwitchEntityDescription, ReolinkChannelEntityDescription):
+    """Configuration of the local pre-roll."""
+
+
+class ClipSwitch(ReolinkChannelCoordinatorEntity, SwitchEntity):
+    """Keep the live substream in RAM or rely on the NVR alone."""
+
+    entity_description = ClipSwitchDescription(
+        key="clip_buffer",
+        name="Clip RAM buffer",
+        translation_key="clip_buffer",
+        entity_category=EntityCategory.CONFIG,
+        always_available=True,
+    )
+
+    @property
+    def is_on(self):
+        return self._host.clip_settings.get(str(self._channel), False)
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        listeners = self._host.clip_listeners[self._channel]
+        listeners.add(self.async_write_ha_state)
+        self.async_on_remove(lambda: listeners.discard(self.async_write_ha_state))
+
+    async def async_turn_on(self, **kwargs):
+        await self._host.set_clip_buffer(self._channel, True)
+
+    async def async_turn_off(self, **kwargs):
+        await self._host.set_clip_buffer(self._channel, False)
