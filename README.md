@@ -9,6 +9,11 @@ Installed through HACS, it lands in `custom_components/reolink/` and **overrides
 the built-in integration**. Nothing needs to be disabled: Home Assistant always
 prefers a custom integration over the one shipped with it.
 
+**[Motion photos](docs/clips.md#motion-photos)** — Set `motion_poster: true`
+on `reolink.vod_download` to select a clear frame around the trigger locally.
+A matching instant JPG remains available if selection fails. Works offline
+without an LLM, GPU or separate server.
+
 Verified on an **RLN8-410-E** (hardware H3MB16, firmware `v2.0.0.269_20042901`).
 
 ## Motion event delivery

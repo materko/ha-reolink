@@ -39,6 +39,7 @@ from homeassistant.util import dt as dt_util, slugify
 from .clip import download, recorder_start
 from .const import DOMAIN, SUPPORT_PTZ_SPEED
 from .host import ReolinkHost
+from .poster import save_poster
 from .util import (
     get_device_uid_and_ch,
     get_seek,
@@ -70,6 +71,7 @@ class ReolinkServiceArgument(StrEnum):
     FILENAME = "filename"
     PRE_ROLL = "pre_roll"
     RECENT_EVENT = "recent_event"
+    MOTION_POSTER = "motion_poster"
     STREAM = "stream"
     DURATION = "duration"
 
@@ -277,7 +279,7 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
     event_time = moment.timestamp() + service_data[ReolinkServiceArgument.PRE_ROLL]
 
     reason = None
-    def saved(method):
+    async def saved(method):
         if direct:
             now = dt_util.utcnow()
             host.clip_results[channel] = {
@@ -296,6 +298,23 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
                     "fallback": reason,
                 })
 
+        if not service_data[ReolinkServiceArgument.MOTION_POSTER]:
+            return {}
+
+        try:
+            poster_path = os.path.splitext(video_path)[0] + ".jpg"
+            if not hass.config.is_allowed_path(poster_path):
+                return {"poster_status": "disallowed"}
+            offset = await hass.async_add_executor_job(
+                save_poster, video_path, service_data[ReolinkServiceArgument.PRE_ROLL]
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Motion poster failed on channel %s (%s)", channel, type(err).__name__)
+            return {"poster_status": "error"}
+        if offset is None:
+            return {"poster_status": "unchanged"}
+        return {"poster_status": "selected", "poster_offset": offset}
+
     if recent and stream_res == "sub" and channel in host.clip_buffers:
         buffer, _ = host.clip_buffers[channel]
         try:
@@ -310,8 +329,8 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
             host.notify_clip(channel)
             _LOGGER.debug("Live clip unavailable on %s (%s)", channel, reason)
         else:
-            saved("rtsp_buffer")
             return {
+                **await saved("rtsp_buffer"),
                 "filename": video_path,
                 "start": moment.isoformat(timespec="seconds"),
                 "duration": duration,
@@ -323,6 +342,7 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
         recording = await _async_find_recording(device, host, channel, moment, stream_res)
 
     if direct:
+        downloaded = False
         async with host.clip_lock:
             if recent:
                 # The recorder indexes an open file late. Map the event's age
@@ -346,18 +366,19 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
                     channel, type(err).__name__,
                 )
             else:
-                saved("baichuan")
-                return {
-                    "filename": video_path,
-                    "start": moment.isoformat(timespec="seconds"),
-                    "duration": duration,
-                    "recording_start": (
-                        recording.start_time.isoformat(timespec="seconds")
-                        if recording is not None else None
-                    ),
-                    "method": "baichuan",
-                }
-
+                downloaded = True
+        if downloaded:
+            return {
+                **await saved("baichuan"),
+                "filename": video_path,
+                "start": moment.isoformat(timespec="seconds"),
+                "duration": duration,
+                "recording_start": (
+                    recording.start_time.isoformat(timespec="seconds")
+                    if recording is not None else None
+                ),
+                "method": "baichuan",
+            }
     if recording is None:
         recording = await _async_find_recording(device, host, channel, moment, stream_res)
     filename = recording.file_name
@@ -409,8 +430,8 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
             translation_placeholders={"device_name": str(device.name)},
         )
 
-    saved("rtmp")
     return {
+        **await saved("rtmp"),
         **({"method": "rtmp"} if direct else {}),
         "filename": video_path,
         "start": moment.isoformat(timespec="seconds"),
@@ -475,6 +496,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 probatio.Optional(ReolinkServiceArgument.DURATION, default=30): probatio.All(
                     cv.positive_int, probatio.Range(min=1, max=600)
                 ),
+                probatio.Optional(ReolinkServiceArgument.MOTION_POSTER, default=False): cv.boolean,
                 probatio.Optional(ReolinkServiceArgument.RECENT_EVENT, default=False): cv.boolean,
                 probatio.Optional(ReolinkServiceArgument.FILENAME): cv.string,
                 probatio.Optional(ReolinkServiceArgument.STREAM, default="sub"): probatio.In(

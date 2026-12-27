@@ -904,6 +904,122 @@ index db68d511ef..07412c65f9 100644
          raise Unresolvable(
              translation_domain=DOMAIN,
              translation_key="unknown_media_item",
+diff --git a/homeassistant/components/reolink/poster.py b/homeassistant/components/reolink/poster.py
+new file mode 100644
+index 0000000000..a192c33e3c
+--- /dev/null
++++ b/homeassistant/components/reolink/poster.py
+@@ -0,0 +1,110 @@
++"""Pick a motion poster from a completed local MP4, off the HA event loop."""
++
++import os
++from pathlib import Path
++from tempfile import NamedTemporaryFile
++from threading import Lock
++
++_DECODE_LOCK = Lock()
++
++
++def _foreground(reference, sample):
++    from PIL import ImageChops, ImageStat
++
++    shift = round(
++        ImageStat.Stat(sample).median[0] - ImageStat.Stat(reference).median[0]
++    )
++    delta = ImageChops.subtract(sample, reference, offset=128 - shift)
++    return delta.point([255 if abs(i - 128) > 18 else 0 for i in range(256)])
++
++
++def _score(reference, previous, current, following):
++    """Reward coherent foreground, local detail and continuing motion."""
++    from PIL import ImageChops, ImageFilter, ImageStat
++
++    # Drop isolated sensor noise and reject scene-wide exposure/IR changes.
++    mask = (
++        _foreground(reference, current)
++        .filter(ImageFilter.BoxBlur(1))
++        .point([255 if i >= 140 else 0 for i in range(256)])
++    )
++    area = mask.histogram()[255]
++    if area < 18 or area > current.width * current.height * 0.60:
++        return 0
++    # A flash or a single insect streak has no nearby matching region.
++    adjacent = (
++        ImageChops.lighter(
++            _foreground(reference, previous),
++            _foreground(reference, following),
++        )
++        .filter(ImageFilter.BoxBlur(5))
++        .point([255 if i > 8 else 0 for i in range(256)])
++    )
++    persistent = ImageChops.darker(mask, adjacent).histogram()[255]
++    if persistent < max(10, area * 0.12):
++        return 0
++    moving = ImageChops.darker(mask, _foreground(previous, current)).histogram()[255]
++    edges = ImageChops.difference(current, current.filter(ImageFilter.BoxBlur(1)))
++    detail = min(12, ImageStat.Stat(edges, mask).mean[0])
++    return (persistent**0.5 + moving**0.5) * (1 + detail / 10)
++
++
++def save_poster(filename, pre_roll):
++    """Replace the matching JPG atomically only on a confident selection."""
++    import av
++
++    path = Path(filename)
++    if path.suffix.lower() != ".mp4":
++        return None
++    target = path.with_suffix(".jpg")
++    # Serialize decoders even when several cameras trigger together.
++    with _DECODE_LOCK, av.open(str(path)) as src:
++        stream = src.streams.video[0]
++        stream.codec_context.thread_count = 2
++        origin = float((stream.start_time or 0) * stream.time_base)
++        start = max(0, pre_roll - 4)
++        if start:
++            src.seek(int((origin + start) * av.time_base))
++        reference = previous = candidate = best = None
++        best_score = 0
++        next_sample = start
++        for frame in src.decode(video=0):
++            if frame.time is None:
++                continue
++            t = frame.time - origin
++            if t > pre_roll + 5.1:
++                break
++            if t < next_sample:
++                continue
++            next_sample = t + 0.36
++            # Exclude timestamp and name overlays in the scoring image only.
++            sample = frame.reformat(width=192, height=120).to_image().convert("L")
++            sample = sample.crop((3, 10, 189, 110))
++            if reference is None:
++                reference = previous = sample
++                continue
++            if candidate is None:
++                candidate, pending = sample, frame
++                continue
++            t = pending.time - origin
++            if t >= pre_roll - 2:
++                score = _score(reference, previous, candidate, sample)
++                score /= 1 + abs(t - pre_roll - 1) * 0.07
++                if score > best_score:
++                    best_score = score
++                    best = pending
++            previous = candidate
++            candidate, pending = sample, frame
++        if best is None:
++            return None
++        selected = round(best.time - origin, 2)
++        image = best.to_image()
++        image.thumbnail((1920, 1440))
++        with NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as tmp:
++            temp = Path(tmp.name)
++        try:
++            image.save(temp, "JPEG", quality=91)
++            os.replace(temp, target)
++        finally:
++            temp.unlink(missing_ok=True)
++        return selected
 diff --git a/homeassistant/components/reolink/sensor.py b/homeassistant/components/reolink/sensor.py
 index e277d7b797..0e47608fa5 100644
 --- a/homeassistant/components/reolink/sensor.py
@@ -1116,10 +1232,10 @@ index e277d7b797..0e47608fa5 100644
 +            return dict(counts) if counts is not None else None
 +        return None
 diff --git a/homeassistant/components/reolink/services.py b/homeassistant/components/reolink/services.py
-index f4d5e38a6f..5e2005d51e 100644
+index f4d5e38a6f..b331cc2f91 100644
 --- a/homeassistant/components/reolink/services.py
 +++ b/homeassistant/components/reolink/services.py
-@@ -1,25 +1,50 @@
+@@ -1,25 +1,51 @@
  """Reolink additional services."""
  
 +import asyncio
@@ -1167,6 +1283,7 @@ index f4d5e38a6f..5e2005d51e 100644
  from .const import DOMAIN, SUPPORT_PTZ_SPEED
  from .host import ReolinkHost
 -from .util import get_device_uid_and_ch, raise_translated_error
++from .poster import save_poster
 +from .util import (
 +    get_device_uid_and_ch,
 +    get_seek,
@@ -1176,7 +1293,7 @@ index f4d5e38a6f..5e2005d51e 100644
  
  if TYPE_CHECKING:
      from .camera import ReolinkCamera
-@@ -31,6 +56,9 @@ class ReolinkService(StrEnum):
+@@ -31,6 +57,9 @@ class ReolinkService(StrEnum):
      PTZ_MOVE = "ptz_move"
      PLAY_CHIME = "play_chime"
      SNAPSHOT_PAST = "snapshot_past"
@@ -1186,12 +1303,13 @@ index f4d5e38a6f..5e2005d51e 100644
  
  
  class ReolinkServiceArgument(StrEnum):
-@@ -40,6 +68,22 @@ class ReolinkServiceArgument(StrEnum):
+@@ -40,6 +69,23 @@ class ReolinkServiceArgument(StrEnum):
      RINGTONE = "ringtone"
      TIMESTAMP = "timestamp"
      FILENAME = "filename"
 +    PRE_ROLL = "pre_roll"
 +    RECENT_EVENT = "recent_event"
++    MOTION_POSTER = "motion_poster"
 +    STREAM = "stream"
 +    DURATION = "duration"
 +
@@ -1209,7 +1327,7 @@ index f4d5e38a6f..5e2005d51e 100644
  
  
  def _write_image(to_file: str, image: bytes) -> None:
-@@ -101,6 +145,280 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
+@@ -101,6 +147,299 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
          await chime.play(ChimeToneEnum[ringtone].value)
  
  
@@ -1345,7 +1463,7 @@ index f4d5e38a6f..5e2005d51e 100644
 +    event_time = moment.timestamp() + service_data[ReolinkServiceArgument.PRE_ROLL]
 +
 +    reason = None
-+    def saved(method):
++    async def saved(method):
 +        if direct:
 +            now = dt_util.utcnow()
 +            host.clip_results[channel] = {
@@ -1364,6 +1482,23 @@ index f4d5e38a6f..5e2005d51e 100644
 +                    "fallback": reason,
 +                })
 +
++        if not service_data[ReolinkServiceArgument.MOTION_POSTER]:
++            return {}
++
++        try:
++            poster_path = os.path.splitext(video_path)[0] + ".jpg"
++            if not hass.config.is_allowed_path(poster_path):
++                return {"poster_status": "disallowed"}
++            offset = await hass.async_add_executor_job(
++                save_poster, video_path, service_data[ReolinkServiceArgument.PRE_ROLL]
++            )
++        except Exception as err:  # noqa: BLE001
++            _LOGGER.warning("Motion poster failed on channel %s (%s)", channel, type(err).__name__)
++            return {"poster_status": "error"}
++        if offset is None:
++            return {"poster_status": "unchanged"}
++        return {"poster_status": "selected", "poster_offset": offset}
++
 +    if recent and stream_res == "sub" and channel in host.clip_buffers:
 +        buffer, _ = host.clip_buffers[channel]
 +        try:
@@ -1378,8 +1513,8 @@ index f4d5e38a6f..5e2005d51e 100644
 +            host.notify_clip(channel)
 +            _LOGGER.debug("Live clip unavailable on %s (%s)", channel, reason)
 +        else:
-+            saved("rtsp_buffer")
 +            return {
++                **await saved("rtsp_buffer"),
 +                "filename": video_path,
 +                "start": moment.isoformat(timespec="seconds"),
 +                "duration": duration,
@@ -1391,6 +1526,7 @@ index f4d5e38a6f..5e2005d51e 100644
 +        recording = await _async_find_recording(device, host, channel, moment, stream_res)
 +
 +    if direct:
++        downloaded = False
 +        async with host.clip_lock:
 +            if recent:
 +                # The recorder indexes an open file late. Map the event's age
@@ -1414,18 +1550,19 @@ index f4d5e38a6f..5e2005d51e 100644
 +                    channel, type(err).__name__,
 +                )
 +            else:
-+                saved("baichuan")
-+                return {
-+                    "filename": video_path,
-+                    "start": moment.isoformat(timespec="seconds"),
-+                    "duration": duration,
-+                    "recording_start": (
-+                        recording.start_time.isoformat(timespec="seconds")
-+                        if recording is not None else None
-+                    ),
-+                    "method": "baichuan",
-+                }
-+
++                downloaded = True
++        if downloaded:
++            return {
++                **await saved("baichuan"),
++                "filename": video_path,
++                "start": moment.isoformat(timespec="seconds"),
++                "duration": duration,
++                "recording_start": (
++                    recording.start_time.isoformat(timespec="seconds")
++                    if recording is not None else None
++                ),
++                "method": "baichuan",
++            }
 +    if recording is None:
 +        recording = await _async_find_recording(device, host, channel, moment, stream_res)
 +    filename = recording.file_name
@@ -1477,8 +1614,8 @@ index f4d5e38a6f..5e2005d51e 100644
 +            translation_placeholders={"device_name": str(device.name)},
 +        )
 +
-+    saved("rtmp")
 +    return {
++        **await saved("rtmp"),
 +        **({"method": "rtmp"} if direct else {}),
 +        "filename": video_path,
 +        "start": moment.isoformat(timespec="seconds"),
@@ -1490,7 +1627,7 @@ index f4d5e38a6f..5e2005d51e 100644
  @callback
  def async_setup_services(hass: HomeAssistant) -> None:
      """Set up Reolink services."""
-@@ -118,6 +436,54 @@ def async_setup_services(hass: HomeAssistant) -> None:
+@@ -118,6 +457,55 @@ def async_setup_services(hass: HomeAssistant) -> None:
              }
          ),
      )
@@ -1533,6 +1670,7 @@ index f4d5e38a6f..5e2005d51e 100644
 +                probatio.Optional(ReolinkServiceArgument.DURATION, default=30): probatio.All(
 +                    cv.positive_int, probatio.Range(min=1, max=600)
 +                ),
++                probatio.Optional(ReolinkServiceArgument.MOTION_POSTER, default=False): cv.boolean,
 +                probatio.Optional(ReolinkServiceArgument.RECENT_EVENT, default=False): cv.boolean,
 +                probatio.Optional(ReolinkServiceArgument.FILENAME): cv.string,
 +                probatio.Optional(ReolinkServiceArgument.STREAM, default="sub"): probatio.In(
@@ -1546,10 +1684,10 @@ index f4d5e38a6f..5e2005d51e 100644
          hass,
          DOMAIN,
 diff --git a/homeassistant/components/reolink/services.yaml b/homeassistant/components/reolink/services.yaml
-index 6cdf81a0cf..cb7a72caf8 100644
+index 6cdf81a0cf..711ffd8587 100644
 --- a/homeassistant/components/reolink/services.yaml
 +++ b/homeassistant/components/reolink/services.yaml
-@@ -17,6 +17,89 @@ ptz_move:
+@@ -17,6 +17,93 @@ ptz_move:
            max: 64
            step: 1
  
@@ -1595,6 +1733,10 @@ index 6cdf81a0cf..cb7a72caf8 100644
 +
 +vod_download:
 +  fields:
++    motion_poster:
++      default: false
++      selector:
++        boolean:
 +    recent_event:
 +      default: false
 +      selector:
@@ -1640,7 +1782,7 @@ index 6cdf81a0cf..cb7a72caf8 100644
    fields:
      device_id:
 diff --git a/homeassistant/components/reolink/strings.json b/homeassistant/components/reolink/strings.json
-index b9f119e40f..b789a94f19 100644
+index b9f119e40f..80a02ecbe2 100644
 --- a/homeassistant/components/reolink/strings.json
 +++ b/homeassistant/components/reolink/strings.json
 @@ -50,6 +50,10 @@
@@ -1720,7 +1862,7 @@ index b9f119e40f..b789a94f19 100644
      "subscription_error": {
        "message": "Error during ONVIF subscription: {err}"
      },
-@@ -1123,6 +1172,70 @@
+@@ -1123,6 +1172,74 @@
          }
        },
        "name": "Take camera snapshot from past"
@@ -1751,6 +1893,10 @@ index b9f119e40f..b789a94f19 100644
 +        "pre_roll": {
 +          "description": "How long before the moment the video should start.",
 +          "name": "Pre-roll"
++        },
++        "motion_poster": {
++          "description": "Select a motion frame from the saved MP4 and replace its matching JPG only if there is enough movement.",
++          "name": "Select motion photo"
 +        },
 +        "recent_event": {
 +          "description": "On firmware 2.x NVRs, use the recorder clock and try an open recording before looking up the file. Use for recent Home Assistant events only.",

@@ -59,6 +59,10 @@ clip_buffer:
 
 vod_download:
   fields:
+    motion_poster:
+      default: false
+      selector:
+        boolean:
     recent_event:
       default: false
       selector:

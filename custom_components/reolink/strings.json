@@ -1200,6 +1200,10 @@
           "description": "How long before the moment the video should start.",
           "name": "Pre-roll"
         },
+        "motion_poster": {
+          "description": "Select a motion frame from the saved MP4 and replace its matching JPG only if there is enough movement.",
+          "name": "Select motion photo"
+        },
         "recent_event": {
           "description": "On firmware 2.x NVRs, use the recorder clock and try an open recording before looking up the file. Use for recent Home Assistant events only.",
           "name": "Recent event"

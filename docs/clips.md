@@ -22,6 +22,40 @@ also returns `clip.method` equal to `baichuan`. RTMP can produce short files,
 so check the actual video duration before treating a fallback as complete.
 The response's duration field is the requested duration.
 
+## Motion photos
+
+Add `motion_poster: true` to the action data above. The default is false.
+Use a unique MP4 path per event in a separate directory for each camera.
+Optionally take a `camera.snapshot` immediately using the same basename and
+a lowercase `.jpg` extension. This photo is available while the video is pending.
+Enabling this option authorizes replacement of that JPG. The MP4 and its
+pre-roll stay intact. The setting affects future downloads only.
+
+After a successful RAM, Baichuan or indexed RTMP save, a local worker samples
+roughly every 0.4 seconds from four seconds before the trigger through five
+seconds after it. The first sample is the reference. Candidates start two
+seconds before the trigger, allowing for some detection delay. The score
+combines sustained foreground area, movement, local detail and proximity to
+the trigger. Timestamp bands are ignored in scoring. A single flash or a
+uniform brightness shift should not win. This is a motion heuristic. It can
+select lights or vehicles and does not identify people. Fog, a blocked lens
+or a very brief event can leave too little evidence to pick a frame.
+
+The decoder uses PyAV and Pillow on the HA host. Decoding is serialized and
+runs outside the event loop. There is no model or external service. The
+selected JPEG fits within 1920 × 1440. A temporary file in the same folder
+is replaced atomically. The service waits for selection, while clip delay
+measures time to MP4 availability. Read `poster_status` in the response:
+
+- `selected` includes `poster_offset` in seconds from the start of the MP4.
+- `unchanged` leaves the instant photo alone if no frame qualifies.
+- `disallowed` or `error` indicates a path or processing problem. The video
+  still succeeds. Without an initial photo there may be no JPEG.
+
+Use a gallery that pairs matching JPG and MP4 files. Video players that
+generate their own poster can still show a different frame. Refresh a cached
+gallery after the download. Disable the option to keep only instant photos.
+
 ## Recording availability
 
 The recorder needs time to write the footage. The downloader asks for an
