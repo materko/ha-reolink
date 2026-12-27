@@ -40,7 +40,9 @@ that periodically start buffers, as they override the switch.
 Five diagnostic sensors show connection state, buffered seconds, last
 save time, method and event-to-save delay. With `recent_event: true` and
 `stream: sub`, downloads use the in-memory RTSP stream first. This avoids
-waiting for the recorder to index an open file. See [setup, memory limits
+waiting for the recorder to index an open file. A fallback applies only to
+that request. The next eligible call tries RAM again. Delayed keyframes
+get a second timing check against the retained buffer. See [setup, memory limits
 and fallback behavior](docs/clips.md#live-substream-buffer).
 
 ## What is patched

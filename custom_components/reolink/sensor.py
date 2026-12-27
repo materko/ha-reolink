@@ -400,7 +400,15 @@ class ClipSensor(ReolinkChannelCoordinatorEntity, SensorEntity):
         if self.entity_description.key != "clip_connection":
             return None
         current = self._host.clip_buffers.get(self._channel)
-        return {"last_fallback": current[0].last_reason if current else None}
+        reader = current[0] if current else None
+        return {
+            "last_fallback": reader.last_reason if reader else None,
+            "last_ram_rejection": reader.last_attempt if reader else None,
+            "clock_recoveries": reader.clock_recoveries if reader else 0,
+            "ram_returns": reader.ram_returns if reader else 0,
+            "ram_first": reader is not None and not current[1].done(),
+            "awaiting_ram_success": reader.awaiting_ram if reader else False,
+        }
 
     async def async_added_to_hass(self):
         await super().async_added_to_hass()

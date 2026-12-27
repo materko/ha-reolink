@@ -315,28 +315,45 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
             return {"poster_status": "unchanged"}
         return {"poster_status": "selected", "poster_offset": offset}
 
-    if recent and stream_res == "sub" and channel in host.clip_buffers:
+    event_start = moment  # Keep HA time even after a recorder clock correction.
+    attempted_tail = None
+
+    async def try_ram(*, retry=False):
+        nonlocal reason, attempted_tail
+        if not recent or stream_res != "sub" or channel not in host.clip_buffers:
+            return None
         buffer, _ = host.clip_buffers[channel]
+        tail = buffer.parts[-1][1] if buffer.parts else None
+        if retry and (tail == attempted_tail or not buffer.covers(event_start, duration)):
+            return None
+        attempted_tail = tail
         try:
-            await buffer.save(moment, duration, video_path)
+            await buffer.save(event_start, duration, video_path)
         except Exception as err:  # noqa: BLE001
             reason = str(err) if type(err) is ValueError and str(err) in {
                 "Missing pre-roll", "Missing tail", "Live stream clock discontinuity",
                 "Discontinuous video", "Incomplete clip", "Invalid MP4 duration",
                 "NVR time outside pre-roll", "Missing MP4 keyframe",
             } else type(err).__name__
-            buffer.last_reason = reason
+            buffer.rejected(event_time, reason)
+            reason = buffer.last_reason
             host.notify_clip(channel)
             _LOGGER.debug("Live clip unavailable on %s (%s)", channel, reason)
         else:
+            buffer.accepted()
+            reason = None
             return {
                 **await saved("rtsp_buffer"),
                 "filename": video_path,
-                "start": moment.isoformat(timespec="seconds"),
+                "start": event_start.isoformat(timespec="seconds"),
                 "duration": duration,
                 "recording_start": None,
                 "method": "rtsp_buffer",
             }
+        return None
+
+    if result := await try_ram():
+        return result
     recording = None
     if not recent:
         recording = await _async_find_recording(device, host, channel, moment, stream_res)
@@ -362,7 +379,7 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
                 )
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning(
-                    "Baichuan clip failed on channel %s (%s), trying indexed playback",
+                    "Baichuan clip failed on channel %s (%s), checking RAM and indexed playback",
                     channel, type(err).__name__,
                 )
             else:
@@ -379,6 +396,9 @@ async def _async_vod_download(service_call: ServiceCall) -> ServiceResponse:
                 ),
                 "method": "baichuan",
             }
+        # A late GOP may have completed during the network attempt.
+        if result := await try_ram(retry=True):
+            return result
     if recording is None:
         recording = await _async_find_recording(device, host, channel, moment, stream_res)
     filename = recording.file_name

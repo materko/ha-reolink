@@ -102,3 +102,30 @@ class TimingTest(unittest.TestCase):
         parts = [(t, t + 4, b"") for t in [100, 104, 108, 116, 120, 124]]
         with self.assertRaises(ValueError):
             module["live_epoch"](parts, [1, 5, 9, 13, 17, 21], 24.9)
+
+class BufferedClockTest(unittest.TestCase):
+    def epoch(self, delays):
+        keys = [8 * i for i in range(len(delays) - 1)]
+        ts = [100 + 8 * i + delay for i, delay in enumerate(delays)]
+        parts = list(zip(ts, ts[1:], [b""] * len(keys)))
+        return module["buffered_epoch"](parts, keys, keys[-1] + 7.8)
+
+    def test_two_delayed_night_fragments(self):
+        self.assertEqual(self.epoch([0, 0, 1.4, 0, 1.6, 0, 0]), 100)
+
+    def test_persistent_jump_and_early_data(self):
+        for delays in ([0, 0, 0, 0, 1.6, 1.6], [0, 0, -2, 0, 0, 0],
+                       [0, 0, 4, 0, 0, 0], [0, 1, 0, 0]):
+            with self.assertRaises(ValueError):
+                self.epoch(delays)
+
+    def test_retry_history(self):
+        reader = module["RecentStream"]()
+        reader.rejected(100, "Live stream clock discontinuity")
+        reader.rejected(100, "Missing pre-roll")
+        self.assertEqual(reader.last_reason, "Live stream clock discontinuity")
+        self.assertEqual(reader.last_attempt, "Missing pre-roll")
+        reader.accepted()
+        reader.accepted()
+        self.assertEqual(reader.ram_returns, 1)
+        self.assertFalse(reader.awaiting_ram)

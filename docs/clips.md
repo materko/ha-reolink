@@ -183,11 +183,37 @@ to video timestamps. At least 75% of the estimates must agree within
 750 ms. Gaps in the source video and truncated output still fail validation.
 Short or ambiguous inputs retain the endpoint consistency check.
 
-The Clip connection sensor exposes last_fallback for the current reader.
-It records the last rejected RAM request, including manual tests. It can
-remain populated after a later success. Missing pre-roll is expected for
-events older than the buffer or immediately after starting the reader.
-A disabled reader uses the recorder directly.
+If the short window fails clock alignment or the selected start is too
+far from its first keyframe, a second pass uses the same generation of
+the retained RAM buffer. This is especially helpful with long keyframe
+intervals at night. It requires at least five matching fragments, a stable
+start and final flush, and at least 60% of the anchors within 750 ms of
+the median. Early offsets over 750 ms and delays over 2.5 seconds fail.
+Frame continuity and output duration checks still run. The 10-second
+alignment limit on recorder downloads stays unchanged.
+
+Each recent substream request tries enabled RAM first, including automation
+retries. Baichuan or indexed RTMP success never switches the reader off.
+After a failed Baichuan attempt, the service checks for newly arrived
+fragments covering the original HA interval before indexed playback.
+An aged-out pre-roll cannot be reconstructed from newer RAM data.
+A disconnected reader retries the substream every five seconds after
+a read failure. Enabling RAM still requires time to accumulate footage.
+
+Clip connection attributes are scoped to the current reader:
+
+- `ram_first` indicates a running preferred RAM reader. Check the sensor
+  state and buffered seconds for actual availability.
+- `awaiting_ram_success` becomes true on rejection and clears on a RAM save.
+- `ram_returns` counts successful returns after one or more rejected attempts.
+- `clock_recoveries` counts successful wider-window timing checks.
+- `last_fallback` retains the initial reason for consecutive rejections of
+  the same event. `last_ram_rejection` shows the latest rejection, which
+  can be missing pre-roll after a long retry. Both include manual tests.
+
+Last clip method reports the previous save. It does not choose the next
+source. A main-stream RTSP probe warning alone does not establish a
+substream failure. Inspect the buffer state and rejection reason first.
 
 Successful recent 2.x downloads fire a reolink_clip_saved event with
 device_id, filename (basename), saved (Unix seconds), delay (seconds),

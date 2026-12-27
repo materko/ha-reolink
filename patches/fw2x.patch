@@ -97,10 +97,10 @@ index f76629fd39..acc9cdd715 100644
 +        return self._host.pullpoint_active
 diff --git a/homeassistant/components/reolink/clip.py b/homeassistant/components/reolink/clip.py
 new file mode 100644
-index 0000000000..230f0b8f4b
+index 0000000000..618bca82db
 --- /dev/null
 +++ b/homeassistant/components/reolink/clip.py
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,433 @@
 +"""Time-based NVR 2.x clips, isolated from the integration's live connection."""
 +
 +import asyncio
@@ -229,12 +229,12 @@ index 0000000000..230f0b8f4b
 +    return epoch
 +
 +
-+def _cut(raw, target, start, duration, epoch):
++def _cut(raw, target, start, duration, epoch, *, buffered=False):
 +    """Remux with an MP4 edit list for the GOP preceding the requested time."""
 +    import av
 +
 +    offset = start.timestamp() - epoch
-+    if not 0 <= offset <= 10:
++    if not 0 <= offset <= (85 if buffered else 10):
 +        raise ValueError("NVR time outside pre-roll")
 +    cut = raw.with_name("clip.mp4")
 +    with av.open(str(raw)) as src:
@@ -347,6 +347,27 @@ index 0000000000..230f0b8f4b
 +    return epoch
 +
 +
++def buffered_epoch(parts, keys, last):
++    """Recover late flushes only when stable anchors bracket the disturbance."""
++    if len(keys) != len(parts) or len(keys) < 5:
++        raise ValueError("Live stream clock discontinuity")
++    # Include the final flush, which is not the start of another stored GOP.
++    anchors = [a - (key - keys[0]) for (a, _, _), key in zip(parts, keys, strict=True)]
++    anchors.append(parts[-1][1] - (last - keys[0]))
++    epoch = median(anchors)
++    good = [abs(t - epoch) <= 0.75 for t in anchors]
++    # A queue can delay arrivals but cannot make video arrive early. Require
++    # recovery at the far end, never extrapolate across a persistent step.
++    if (
++        sum(good) * 5 < len(good) * 3
++        or not good[0]
++        or not good[-1]
++        or any(not -0.75 <= t - epoch <= 2.5 for t in anchors)
++    ):
++        raise ValueError("Live stream clock discontinuity")
++    return median(t for t, ok in zip(anchors, good, strict=True) if ok)
++
++
 +class RecentStream:
 +    """Bounded, in-memory RTSP substream fragments for one wired channel."""
 +
@@ -355,6 +376,33 @@ index 0000000000..230f0b8f4b
 +        self.header = b""
 +        self.reconnecting = False
 +        self.last_reason = None
++        self.last_attempt = None
++        self.last_failure_start = None
++        self.clock_recoveries = 0
++        self.ram_returns = 0
++        self.awaiting_ram = False
++
++    def accepted(self):
++        """Count the first successful RAM save after a rejected request."""
++        if self.awaiting_ram:
++            self.ram_returns += 1
++            self.awaiting_ram = False
++
++    def covers(self, start, duration):
++        """Can a retry still recover the full interval from this reader?"""
++        return bool(
++            self.parts
++            and self.parts[0][0] <= start.timestamp()
++            and self.parts[-1][1] >= start.timestamp() + duration
++        )
++
++    def rejected(self, start, reason):
++        """Keep the original reason when a later retry ages out of RAM."""
++        if start != self.last_failure_start:
++            self.last_failure_start = start
++            self.last_reason = reason
++        self.last_attempt = reason
++        self.awaiting_ram = True
 +
 +    def health(self, now):
 +        """Report completed media only, excluding stale fragments."""
@@ -449,12 +497,25 @@ index 0000000000..230f0b8f4b
 +            raise ValueError("Missing pre-roll")
 +        if parts[-1][1] < stamp + duration:
 +            raise ValueError("Missing tail")
-+        await asyncio.to_thread(
-+            self._write, self.header, parts, start, duration, Path(target)
-+        )
++        # Freeze the same generation before yielding. The reader can reconnect
++        # while the worker is validating the first cut.
++        header, window = self.header, list(self.parts)
++        try:
++            await asyncio.to_thread(
++                self._write, header, parts, start, duration, Path(target)
++            )
++        except ValueError as err:
++            if str(err) not in {
++                "Live stream clock discontinuity", "NVR time outside pre-roll"
++            }:
++                raise
++            await asyncio.to_thread(
++                self._write, header, window, start, duration, Path(target), True
++            )
++            self.clock_recoveries += 1
 +
 +    @staticmethod
-+    def _write(header, parts, start, duration, target):
++    def _write(header, parts, start, duration, target, recover=False):
 +        with TemporaryDirectory(dir=target.parent) as tmp:
 +            raw = Path(tmp) / "live.mp4"
 +            raw.write_bytes(header + b"".join(p[2] for p in parts))
@@ -470,8 +531,9 @@ index 0000000000..230f0b8f4b
 +                    last = float(packet.pts * packet.time_base)
 +                    if packet.is_keyframe:
 +                        keys.append(last)
-+                epoch = live_epoch(parts, keys, last)
-+            _cut(raw, target, start, duration, epoch)
++                align = buffered_epoch if recover else live_epoch
++                epoch = align(parts, keys, last)
++            _cut(raw, target, start, duration, epoch, buffered=recover)
 diff --git a/homeassistant/components/reolink/diagnostics.py b/homeassistant/components/reolink/diagnostics.py
 index 84d7bb59a4..c13eee7115 100644
 --- a/homeassistant/components/reolink/diagnostics.py
@@ -1021,7 +1083,7 @@ index 0000000000..a192c33e3c
 +            temp.unlink(missing_ok=True)
 +        return selected
 diff --git a/homeassistant/components/reolink/sensor.py b/homeassistant/components/reolink/sensor.py
-index e277d7b797..0e47608fa5 100644
+index e277d7b797..905abc9c15 100644
 --- a/homeassistant/components/reolink/sensor.py
 +++ b/homeassistant/components/reolink/sensor.py
 @@ -2,7 +2,7 @@
@@ -1072,7 +1134,7 @@ index e277d7b797..0e47608fa5 100644
      async_add_entities(entities)
  
  
-@@ -321,3 +331,158 @@ class ReolinkHddSensorEntity(ReolinkHostCoordinatorEntity, SensorEntity):
+@@ -321,3 +331,166 @@ class ReolinkHddSensorEntity(ReolinkHostCoordinatorEntity, SensorEntity):
      def available(self) -> bool:
          """Return True if entity is available."""
          return self._host.api.hdd_available(self._hdd_index) and super().available
@@ -1145,7 +1207,15 @@ index e277d7b797..0e47608fa5 100644
 +        if self.entity_description.key != "clip_connection":
 +            return None
 +        current = self._host.clip_buffers.get(self._channel)
-+        return {"last_fallback": current[0].last_reason if current else None}
++        reader = current[0] if current else None
++        return {
++            "last_fallback": reader.last_reason if reader else None,
++            "last_ram_rejection": reader.last_attempt if reader else None,
++            "clock_recoveries": reader.clock_recoveries if reader else 0,
++            "ram_returns": reader.ram_returns if reader else 0,
++            "ram_first": reader is not None and not current[1].done(),
++            "awaiting_ram_success": reader.awaiting_ram if reader else False,
++        }
 +
 +    async def async_added_to_hass(self):
 +        await super().async_added_to_hass()
@@ -1232,7 +1302,7 @@ index e277d7b797..0e47608fa5 100644
 +            return dict(counts) if counts is not None else None
 +        return None
 diff --git a/homeassistant/components/reolink/services.py b/homeassistant/components/reolink/services.py
-index f4d5e38a6f..b331cc2f91 100644
+index f4d5e38a6f..a74e422989 100644
 --- a/homeassistant/components/reolink/services.py
 +++ b/homeassistant/components/reolink/services.py
 @@ -1,25 +1,51 @@
@@ -1327,7 +1397,7 @@ index f4d5e38a6f..b331cc2f91 100644
  
  
  def _write_image(to_file: str, image: bytes) -> None:
-@@ -101,6 +147,299 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
+@@ -101,6 +147,319 @@ async def _async_play_chime(service_call: ServiceCall) -> None:
          await chime.play(ChimeToneEnum[ringtone].value)
  
  
@@ -1499,28 +1569,45 @@ index f4d5e38a6f..b331cc2f91 100644
 +            return {"poster_status": "unchanged"}
 +        return {"poster_status": "selected", "poster_offset": offset}
 +
-+    if recent and stream_res == "sub" and channel in host.clip_buffers:
++    event_start = moment  # Keep HA time even after a recorder clock correction.
++    attempted_tail = None
++
++    async def try_ram(*, retry=False):
++        nonlocal reason, attempted_tail
++        if not recent or stream_res != "sub" or channel not in host.clip_buffers:
++            return None
 +        buffer, _ = host.clip_buffers[channel]
++        tail = buffer.parts[-1][1] if buffer.parts else None
++        if retry and (tail == attempted_tail or not buffer.covers(event_start, duration)):
++            return None
++        attempted_tail = tail
 +        try:
-+            await buffer.save(moment, duration, video_path)
++            await buffer.save(event_start, duration, video_path)
 +        except Exception as err:  # noqa: BLE001
 +            reason = str(err) if type(err) is ValueError and str(err) in {
 +                "Missing pre-roll", "Missing tail", "Live stream clock discontinuity",
 +                "Discontinuous video", "Incomplete clip", "Invalid MP4 duration",
 +                "NVR time outside pre-roll", "Missing MP4 keyframe",
 +            } else type(err).__name__
-+            buffer.last_reason = reason
++            buffer.rejected(event_time, reason)
++            reason = buffer.last_reason
 +            host.notify_clip(channel)
 +            _LOGGER.debug("Live clip unavailable on %s (%s)", channel, reason)
 +        else:
++            buffer.accepted()
++            reason = None
 +            return {
 +                **await saved("rtsp_buffer"),
 +                "filename": video_path,
-+                "start": moment.isoformat(timespec="seconds"),
++                "start": event_start.isoformat(timespec="seconds"),
 +                "duration": duration,
 +                "recording_start": None,
 +                "method": "rtsp_buffer",
 +            }
++        return None
++
++    if result := await try_ram():
++        return result
 +    recording = None
 +    if not recent:
 +        recording = await _async_find_recording(device, host, channel, moment, stream_res)
@@ -1546,7 +1633,7 @@ index f4d5e38a6f..b331cc2f91 100644
 +                )
 +            except Exception as err:  # noqa: BLE001
 +                _LOGGER.warning(
-+                    "Baichuan clip failed on channel %s (%s), trying indexed playback",
++                    "Baichuan clip failed on channel %s (%s), checking RAM and indexed playback",
 +                    channel, type(err).__name__,
 +                )
 +            else:
@@ -1563,6 +1650,9 @@ index f4d5e38a6f..b331cc2f91 100644
 +                ),
 +                "method": "baichuan",
 +            }
++        # A late GOP may have completed during the network attempt.
++        if result := await try_ram(retry=True):
++            return result
 +    if recording is None:
 +        recording = await _async_find_recording(device, host, channel, moment, stream_res)
 +    filename = recording.file_name
@@ -1627,7 +1717,7 @@ index f4d5e38a6f..b331cc2f91 100644
  @callback
  def async_setup_services(hass: HomeAssistant) -> None:
      """Set up Reolink services."""
-@@ -118,6 +457,55 @@ def async_setup_services(hass: HomeAssistant) -> None:
+@@ -118,6 +477,55 @@ def async_setup_services(hass: HomeAssistant) -> None:
              }
          ),
      )

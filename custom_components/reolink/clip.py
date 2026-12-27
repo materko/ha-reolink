@@ -126,12 +126,12 @@ async def _receive(chunks, binary, raw):
     return epoch
 
 
-def _cut(raw, target, start, duration, epoch):
+def _cut(raw, target, start, duration, epoch, *, buffered=False):
     """Remux with an MP4 edit list for the GOP preceding the requested time."""
     import av
 
     offset = start.timestamp() - epoch
-    if not 0 <= offset <= 10:
+    if not 0 <= offset <= (85 if buffered else 10):
         raise ValueError("NVR time outside pre-roll")
     cut = raw.with_name("clip.mp4")
     with av.open(str(raw)) as src:
@@ -244,6 +244,27 @@ def live_epoch(parts, keys, last):
     return epoch
 
 
+def buffered_epoch(parts, keys, last):
+    """Recover late flushes only when stable anchors bracket the disturbance."""
+    if len(keys) != len(parts) or len(keys) < 5:
+        raise ValueError("Live stream clock discontinuity")
+    # Include the final flush, which is not the start of another stored GOP.
+    anchors = [a - (key - keys[0]) for (a, _, _), key in zip(parts, keys, strict=True)]
+    anchors.append(parts[-1][1] - (last - keys[0]))
+    epoch = median(anchors)
+    good = [abs(t - epoch) <= 0.75 for t in anchors]
+    # A queue can delay arrivals but cannot make video arrive early. Require
+    # recovery at the far end, never extrapolate across a persistent step.
+    if (
+        sum(good) * 5 < len(good) * 3
+        or not good[0]
+        or not good[-1]
+        or any(not -0.75 <= t - epoch <= 2.5 for t in anchors)
+    ):
+        raise ValueError("Live stream clock discontinuity")
+    return median(t for t, ok in zip(anchors, good, strict=True) if ok)
+
+
 class RecentStream:
     """Bounded, in-memory RTSP substream fragments for one wired channel."""
 
@@ -252,6 +273,33 @@ class RecentStream:
         self.header = b""
         self.reconnecting = False
         self.last_reason = None
+        self.last_attempt = None
+        self.last_failure_start = None
+        self.clock_recoveries = 0
+        self.ram_returns = 0
+        self.awaiting_ram = False
+
+    def accepted(self):
+        """Count the first successful RAM save after a rejected request."""
+        if self.awaiting_ram:
+            self.ram_returns += 1
+            self.awaiting_ram = False
+
+    def covers(self, start, duration):
+        """Can a retry still recover the full interval from this reader?"""
+        return bool(
+            self.parts
+            and self.parts[0][0] <= start.timestamp()
+            and self.parts[-1][1] >= start.timestamp() + duration
+        )
+
+    def rejected(self, start, reason):
+        """Keep the original reason when a later retry ages out of RAM."""
+        if start != self.last_failure_start:
+            self.last_failure_start = start
+            self.last_reason = reason
+        self.last_attempt = reason
+        self.awaiting_ram = True
 
     def health(self, now):
         """Report completed media only, excluding stale fragments."""
@@ -346,12 +394,25 @@ class RecentStream:
             raise ValueError("Missing pre-roll")
         if parts[-1][1] < stamp + duration:
             raise ValueError("Missing tail")
-        await asyncio.to_thread(
-            self._write, self.header, parts, start, duration, Path(target)
-        )
+        # Freeze the same generation before yielding. The reader can reconnect
+        # while the worker is validating the first cut.
+        header, window = self.header, list(self.parts)
+        try:
+            await asyncio.to_thread(
+                self._write, header, parts, start, duration, Path(target)
+            )
+        except ValueError as err:
+            if str(err) not in {
+                "Live stream clock discontinuity", "NVR time outside pre-roll"
+            }:
+                raise
+            await asyncio.to_thread(
+                self._write, header, window, start, duration, Path(target), True
+            )
+            self.clock_recoveries += 1
 
     @staticmethod
-    def _write(header, parts, start, duration, target):
+    def _write(header, parts, start, duration, target, recover=False):
         with TemporaryDirectory(dir=target.parent) as tmp:
             raw = Path(tmp) / "live.mp4"
             raw.write_bytes(header + b"".join(p[2] for p in parts))
@@ -367,5 +428,6 @@ class RecentStream:
                     last = float(packet.pts * packet.time_base)
                     if packet.is_keyframe:
                         keys.append(last)
-                epoch = live_epoch(parts, keys, last)
-            _cut(raw, target, start, duration, epoch)
+                align = buffered_epoch if recover else live_epoch
+                epoch = align(parts, keys, last)
+            _cut(raw, target, start, duration, epoch, buffered=recover)
