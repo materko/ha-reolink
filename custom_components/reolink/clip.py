@@ -6,7 +6,7 @@ import struct
 import time
 from collections import deque
 from contextlib import aclosing
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
@@ -259,10 +259,48 @@ def buffered_epoch(parts, keys, last):
         sum(good) * 5 < len(good) * 3
         or not good[0]
         or not good[-1]
-        or any(not -0.75 <= t - epoch <= 2.5 for t in anchors)
+        or any(not -0.75 <= t - epoch <= 12 for t in anchors)
+        # Accept larger bursts only between two reliable boundaries.
+        or any(
+            t - epoch > 2.5 and not (
+                len(keys) >= 8
+                and good[i - 1]
+                and parts[i - 1][1] - parts[i - 1][0] > 10
+                and (
+                    good[i + 1]
+                    or (
+                        i + 2 < len(good)
+                        and good[i + 2]
+                        and 0 < anchors[i + 1] - epoch <= 2.5
+                        and parts[i][1] - parts[i][0] < 1
+                    )
+                )
+            )
+            for i, t in enumerate(anchors[1:-1], 1)
+        )
     ):
         raise ValueError("Live stream clock discontinuity")
     return median(t for t, ok in zip(anchors, good, strict=True) if ok)
+
+
+def ffmpeg_category(line):
+    """Report only allow-listed categories, even for malformed log output."""
+    line = line.lower()
+    for needle, category in (
+        (b"401 unauthorized", "authentication"),
+        (b"timed out", "timeout"),
+        (b"connection reset", "connection_reset"),
+        (b"connection refused", "connection_refused"),
+        (b"broken pipe", "broken_pipe"),
+        (b"invalid data", "invalid_data"),
+        (b"non monoton", "timestamps"),
+        (b"missed", "packet_loss"),
+        (b"corrupt", "corrupt_packet"),
+        (b"end of file", "eof"),
+    ):
+        if needle in line:
+            return category
+    return "ffmpeg"
 
 
 class RecentStream:
@@ -275,6 +313,14 @@ class RecentStream:
         self.last_reason = None
         self.last_attempt = None
         self.last_failure_start = None
+        self.reset_count = 0
+        self.last_reset = None
+        self.last_reset_reason = None
+        self.late_fragments = 0
+        self.longest_interval = 0
+        self.ffmpeg_errors = 0
+        self.last_ffmpeg_error = None
+        self.last_ffmpeg_error_at = None
         self.clock_recoveries = 0
         self.ram_returns = 0
         self.awaiting_ram = False
@@ -309,16 +355,68 @@ class RecentStream:
             return ("stalled", 0)
         return ("connected", int(self.parts[-1][1] - self.parts[0][0]))
 
+    def _reset(self, reason):
+        """Clear only incompatible generations. Count actual losses of data."""
+        if self.parts:
+            self.reset_count += 1
+            self.last_reset = datetime.now(UTC).isoformat(timespec="seconds")
+            self.last_reset_reason = reason
+            self.parts.clear()
+
+    def _error(self, category):
+        self.ffmpeg_errors += 1
+        self.last_ffmpeg_error = category
+        self.last_ffmpeg_error_at = datetime.now(UTC).isoformat(timespec="seconds")
+
+    async def _stderr(self, stream):
+        """Drain continuously. Never store stderr, URLs, credentials or paths."""
+        pending = b""
+        while chunk := await stream.read(4096):
+            lines = (pending + chunk).split(b"\n")
+            pending = lines.pop()[:1024]
+            for line in lines:
+                if line.strip():
+                    self._error(ffmpeg_category(line))
+        if pending.strip():
+            self._error(ffmpeg_category(pending))
+
+    def _append(self, previous, now, fragment):
+        """A long delivery interval does not establish a break in media time."""
+        elapsed = now - previous
+        if elapsed < 0:
+            self._reset("clock_reversed")
+            return
+        if elapsed > 10:
+            self.late_fragments += 1
+        self.longest_interval = max(self.longest_interval, round(elapsed, 2))
+        self.parts.append((previous, now, fragment))
+        self.reconnecting = False
+        while self.parts and (
+            now - self.parts[0][0] > 85
+            or sum(len(p[2]) for p in self.parts) > 8388608
+        ):
+            self.parts.popleft()
+
     async def run(self, binary, url):
         while True:
+            errors = self.ffmpeg_errors
             try:
                 await self._read(binary, url)
-            except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
-                pass
-            finally:
-                self.reconnecting = True
-                self.parts.clear()
-                self.header = b""
+                reason = "eof"
+            except asyncio.IncompleteReadError:
+                reason = "eof"
+            except TimeoutError:
+                reason = "timeout"
+            except ValueError:
+                reason = "invalid_fragment"
+            except OSError:
+                reason = "process_io"
+            # Cancellation during HA shutdown must not count as a failure.
+            if errors == self.ffmpeg_errors:
+                self._error(reason)
+            self.reconnecting = True
+            self._reset(reason)
+            self.header = b""
             await asyncio.sleep(5)
 
     async def _read(self, binary, url):
@@ -347,8 +445,9 @@ class RecentStream:
             "mp4",
             "pipe:1",
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
+        drain = asyncio.create_task(self._stderr(proc.stderr))
         try:
             pending = b""
             previous = None
@@ -365,25 +464,18 @@ class RecentStream:
                     pending = data
                 elif box[4:] == b"mdat" and pending:
                     now = time.time()
-                    if previous is not None and not 0 < now - previous <= 10:
-                        self.parts.clear()
-                        previous = None
                     if previous is not None:
-                        self.parts.append((previous, now, pending + data))
+                        self._append(previous, now, pending + data)
                     pending = b""
                     previous = now
-                    while self.parts and (
-                        now - self.parts[0][0] > 85
-                        or sum(len(p[2]) for p in self.parts) > 8388608
-                    ):
-                        self.parts.popleft()
         finally:
             if proc.returncode is None:
                 try:
                     proc.kill()
                 except ProcessLookupError:
                     pass
-            await proc.communicate()
+            # communicate() would compete with the dedicated stderr reader.
+            await asyncio.gather(proc.stdout.read(), drain, proc.wait())
 
     async def save(self, start, duration, target):
         stamp = start.timestamp()

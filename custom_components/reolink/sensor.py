@@ -402,6 +402,14 @@ class ClipSensor(ReolinkChannelCoordinatorEntity, SensorEntity):
         current = self._host.clip_buffers.get(self._channel)
         reader = current[0] if current else None
         return {
+            "buffer_resets": reader.reset_count if reader else None,
+            "last_reset": reader.last_reset if reader else None,
+            "last_reset_reason": reader.last_reset_reason if reader else None,
+            "late_fragments": reader.late_fragments if reader else None,
+            "longest_interval": reader.longest_interval if reader else None,
+            "ffmpeg_errors": reader.ffmpeg_errors if reader else None,
+            "last_ffmpeg_error": reader.last_ffmpeg_error if reader else None,
+            "last_ffmpeg_error_at": reader.last_ffmpeg_error_at if reader else None,
             "last_fallback": reader.last_reason if reader else None,
             "last_ram_rejection": reader.last_attempt if reader else None,
             "clock_recoveries": reader.clock_recoveries if reader else 0,

@@ -45,6 +45,10 @@ that request. The next eligible call tries RAM again. Delayed keyframes
 get a second timing check against the retained buffer. See [setup, memory limits
 and fallback behavior](docs/clips.md#live-substream-buffer).
 
+A delayed RTSP fragment no longer clears the buffer just because its
+arrival took more than ten seconds. The Clip connection sensor reports
+[resets, delivery delays and sanitized FFmpeg errors](docs/clips.md#reader-resets-and-ffmpeg-errors).
+
 ## What is patched
 
 For firmware 2.x NVRs, `reolink.vod_download` uses Baichuan DownloadByTime

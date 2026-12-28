@@ -129,3 +129,61 @@ class BufferedClockTest(unittest.TestCase):
         reader.accepted()
         self.assertEqual(reader.ram_returns, 1)
         self.assertFalse(reader.awaiting_ram)
+
+class StreamHealthTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.reader = module["RecentStream"]()
+
+    def test_long_and_bunched_deliveries_keep_pre_roll(self):
+        reader = self.reader
+        for a,b in [(100,104),(104,116),(116,116),(116,117)]:
+            reader._append(a,b,b"piece")
+        self.assertEqual(reader.health(117), ("connected",17))
+        self.assertEqual(reader.late_fragments, 1)
+        self.assertEqual(reader.reset_count, 0)
+        self.assertEqual(reader.longest_interval, 12)
+
+    def test_clock_reversal_and_retention(self):
+        for i in range(110):
+            self.reader._append(i,i+1,b"piece")
+        self.assertEqual(self.reader.health(110), ("connected",85))
+        self.assertEqual(self.reader.reset_count, 0)
+        self.reader._append(110,109,b"piece")
+        self.assertEqual(self.reader.reset_count, 1)
+        self.assertFalse(self.reader.parts)
+
+    async def test_safe_stderr(self):
+        from asyncio import StreamReader
+
+        stream = StreamReader()
+        stream.feed_data(b"rtsp://name:private@host/ 401 Unauthorized\n" + b"x"*90000+b"\nabc")
+        stream.feed_data(b" connection reset by peer")
+        stream.feed_eof()
+        await self.reader._stderr(stream)
+        self.assertEqual(self.reader.ffmpeg_errors, 3)
+        self.assertEqual(self.reader.last_ffmpeg_error, "connection_reset")
+        self.assertNotIn("private",repr(vars(self.reader)))
+
+    async def test_reconnect_and_cancel(self):
+        import asyncio
+        from unittest.mock import patch, AsyncMock
+
+        self.reader._append(10,14,b"frag")
+        self.reader.header = b"old"
+        self.reader._read = AsyncMock(side_effect=TimeoutError)
+        with patch("asyncio.sleep",side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.reader.run("binary","url")
+        self.assertEqual(self.reader.reset_count,1)
+        self.assertEqual(self.reader.last_reset_reason,"timeout")
+        self.assertEqual(self.reader.ffmpeg_errors,1)
+        self.assertFalse(self.reader.header)
+        self.reader._read = AsyncMock(side_effect=asyncio.CancelledError)
+        with self.assertRaises(asyncio.CancelledError):
+            await self.reader.run("binary","url")
+        self.assertEqual(self.reader.ffmpeg_errors,1)
+
+    def test_recover_bracketed_long_delivery(self):
+        self.assertEqual(BufferedClockTest().epoch([0,0,0,4,0,0,0,0,0,0]),100)
+        with self.assertRaises(ValueError):
+            BufferedClockTest().epoch([0,0,0,4,4,0,0,0,0,0])

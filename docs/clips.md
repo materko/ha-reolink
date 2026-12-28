@@ -156,6 +156,32 @@ recent intervals with code 400 and can return 2560 x 1920 even when
 supportSub=1 and streamType=subStream are sent. Recorder fallback can
 therefore be larger or later. Main and historical requests bypass RAM.
 
+### Reader resets and FFmpeg errors
+
+An interval over ten seconds between two completed fragments is a delivery
+warning. It no longer discards pre-roll. Back-to-back fragments may also
+have identical arrival timestamps. The rolling 85-second and 8 MiB limits
+still apply. MP4 validation checks video timestamps when saving. The reader
+discards incompatible data on an actual restart or reversed wall clock.
+It never splices two FFmpeg sessions together. The timeout for reading a
+box is 18 seconds. After a read failure the reader retries after five seconds.
+
+The Clip connection entity exposes these attributes per camera:
+
+| Attribute | Meaning |
+|---|---|
+| `buffer_resets` | Number of times a nonempty buffer was discarded, excluding ordinary eviction and shutdown |
+| `last_reset`, `last_reset_reason` | UTC timestamp and cause of the last discard |
+| `late_fragments`, `longest_interval` | Completed intervals over 10 seconds and longest measured interval in seconds |
+| `ffmpeg_errors` | Error-level stderr lines plus a read failure when no error line was reported during that process |
+| `last_ffmpeg_error`, `last_ffmpeg_error_at` | Allow-listed error category and UTC time. Raw stderr and RTSP credentials are never exported |
+
+Counters reset on reader recreation, including an HA restart, and survive
+automatic FFmpeg retries. A single failure can produce multiple lines.
+Compare Clip buffered seconds with the configured pre-roll and check that
+the reader is connected before assuming enough history is available.
+A healthy buffer now cannot restore a previous missing pre-roll.
+
 ### Camera diagnostics
 
 | Sensor | Value |
@@ -188,7 +214,10 @@ far from its first keyframe, a second pass uses the same generation of
 the retained RAM buffer. This is especially helpful with long keyframe
 intervals at night. It requires at least five matching fragments, a stable
 start and final flush, and at least 60% of the anchors within 750 ms of
-the median. Early offsets over 750 ms and delays over 2.5 seconds fail.
+the median. Early offsets over 750 ms fail. A delay over 2.5 seconds requires at
+least eight fragments, a delivery interval over 10 seconds, and a return
+to stable timing immediately or after one rapidly delivered fragment with
+at most 2.5 seconds of residual delay. Delays over 12 seconds fail.
 Frame continuity and output duration checks still run. The 10-second
 alignment limit on recorder downloads stays unchanged.
 
